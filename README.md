@@ -1,0 +1,29 @@
+# Paperdesk
+
+Paperdesk is a browser-based PDF workspace built with React, TypeScript, PDF.js, and pdf-lib. It can open and preview PDFs, add text to pages, reorder/remove/extract pages, add blank pages, download the result, convert Word `.docx` text to PDF, and save drafts to a Firebase account.
+
+## Run locally
+
+1. Install Node.js 22 or newer.
+2. Copy `.env.example` to `.env` and fill in the web app configuration from your Firebase project.
+3. In Firebase Console, enable **Authentication → Email/Password**, create a **Cloud Firestore** database and **Storage** bucket, and deploy the rules in `firestore.rules` and `storage.rules`.
+4. Install and start:
+
+   ```sh
+   npm install
+   npm run dev
+   ```
+
+Email verification is required before the workspace is available. Firebase web configuration is included in the client bundle by design; access control is enforced by Firebase Authentication and the included user-scoped rules. Never put service-account credentials in this app.
+
+## Publish on GitHub Pages
+
+1. Push this project to a GitHub repository. The Pages base path is inferred from the repository name during deployment.
+2. Add the five `VITE_FIREBASE_*` values from `.env.example` as repository **Actions secrets**.
+3. In repository **Settings → Pages**, select **GitHub Actions** as the build and deployment source.
+4. Add the deployed Pages URL to Firebase Authentication's **Authorized domains**.
+5. Push to the `main` branch or run the **Deploy Paperdesk to GitHub Pages** workflow.
+
+## Current editing scope
+
+Text is placed at the top of the selected page; this is an overlay rather than editing existing PDF text. Word import extracts document text and lays it out in a simple PDF; complex formatting, tables, and images may not be retained. Edits can be repeated in the same open document and downloaded or saved as a new cloud draft. Documents are processed in the browser; drafts are stored in the signed-in user's Firebase Storage folder.
