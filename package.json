@@ -11,11 +11,13 @@
   "dependencies": {
     "firebase": "^11.10.0",
     "jspdf": "^3.0.1",
+    "konva": "^10.13.0",
     "mammoth": "^1.9.1",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^5.3.31",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "react-konva": "^19.3.2"
   },
   "devDependencies": {
     "@types/react": "^19.1.8",

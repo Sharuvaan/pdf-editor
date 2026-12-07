@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { Stage, Layer, Text as KonvaText, Transformer } from "react-konva";
+import type Konva from "konva";
 import type { ChangeEvent, FormEvent } from "react";
 import {
   createUserWithEmailAndPassword,
@@ -36,6 +38,113 @@ type Draft = {
   updatedAt?: { toDate: () => Date };
 };
 
+type TextBox = {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  fontSize: number;
+  color: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  align: "left" | "center" | "right";
+};
+
+function EditableTextBox({
+  item,
+  selected,
+  onSelect,
+  onChange,
+}: {
+  item: TextBox;
+  selected: boolean;
+  onSelect: () => void;
+  onChange: (next: TextBox) => void;
+}) {
+  const textRef = useRef<Konva.Text>(null);
+  const transformerRef = useRef<Konva.Transformer>(null);
+
+  useEffect(() => {
+    if (!selected || !textRef.current || !transformerRef.current) return;
+
+    transformerRef.current.nodes([textRef.current]);
+    transformerRef.current.getLayer()?.batchDraw();
+  }, [selected]);
+
+  return (
+    <>
+      <KonvaText
+        ref={textRef}
+        x={item.x}
+        y={item.y}
+        width={item.width}
+        text={item.text}
+        fontSize={item.fontSize}
+        fill={item.color}
+        fontStyle={
+          item.bold && item.italic
+            ? "bold italic"
+            : item.bold
+              ? "bold"
+              : item.italic
+                ? "italic"
+                : "normal"
+        }
+        textDecoration={item.underline ? "underline" : ""}
+        align={item.align}
+        draggable
+        onClick={onSelect}
+        onTap={onSelect}
+        onDragEnd={(event) => {
+          onChange({
+            ...item,
+            x: event.target.x(),
+            y: event.target.y(),
+          });
+        }}
+        onTransformEnd={() => {
+          const node = textRef.current;
+          if (!node) return;
+
+          const scaleX = node.scaleX();
+          const scaleY = node.scaleY();
+
+          node.scaleX(1);
+          node.scaleY(1);
+
+          onChange({
+            ...item,
+            x: node.x(),
+            y: node.y(),
+            width: Math.max(40, node.width() * scaleX),
+            fontSize: Math.max(8, item.fontSize * scaleY),
+          });
+        }}
+      />
+
+      {selected && (
+        <Transformer
+          ref={transformerRef}
+          rotateEnabled={false}
+          enabledAnchors={[
+            "middle-left",
+            "middle-right",
+            "top-left",
+            "top-right",
+            "bottom-left",
+            "bottom-right",
+          ]}
+          boundBoxFunc={(oldBox, newBox) =>
+            newBox.width < 40 || newBox.height < 15 ? oldBox : newBox
+          }
+        />
+      )}
+    </>
+  );
+}
+
 function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -50,7 +159,9 @@ function App() {
   const [page, setPage] = useState(0);
   const [pageCount, setPageCount] = useState(0);
   const [drafts, setDrafts] = useState<Draft[]>([]);
-  const [annotation, setAnnotation] = useState("");
+  const [textBoxes, setTextBoxes] = useState<TextBox[]>([]);
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [showDrafts, setShowDrafts] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -82,6 +193,10 @@ function App() {
       const canvas = canvasRef.current;
       canvas.width = viewport.width;
       canvas.height = viewport.height;
+      setCanvasSize({
+        width: viewport.width,
+        height: viewport.height,
+    });
       await pdfPage.render({ canvas, canvasContext: canvas.getContext("2d")!, viewport }).promise;
     }
     renderPage().catch((error: unknown) => setNotice(error instanceof Error ? error.message : "Could not render this PDF."));
@@ -140,6 +255,8 @@ function App() {
       setFileName(file.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setTextBoxes([]);
+      setSelectedTextId(null);
       setShowDrafts(false);
       setNotice("");
     } catch (error) {
@@ -162,22 +279,120 @@ function App() {
     }
   }
 
-  async function addText() {
-    if (!annotation.trim()) return;
-    await updatePdf(async (pdf) => {
-      const target = pdf.getPage(page);
-      const font = await pdf.embedFont(StandardFonts.Helvetica);
-      target.drawText(annotation.trim(), {
-        x: 48,
-        y: Math.max(50, target.getHeight() - 80),
-        size: 14,
+  function addTextBox() {
+  const id = crypto.randomUUID();
+
+  const newBox: TextBox = {
+    id,
+    text: "Double-click or edit this text",
+    x: 40,
+    y: 40,
+    width: 280,
+    fontSize: 24,
+    color: "#1e293b",
+    bold: false,
+    italic: false,
+    underline: false,
+    align: "left",
+  };
+
+  setTextBoxes((current) => [...current, newBox]);
+  setSelectedTextId(id);
+}
+
+function updateTextBox(id: string, changes: Partial<TextBox>) {
+  setTextBoxes((current) =>
+    current.map((item) =>
+      item.id === id ? { ...item, ...changes } : item
+    )
+  );
+}
+
+function deleteSelectedTextBox() {
+  if (!selectedTextId) return;
+
+  setTextBoxes((current) =>
+    current.filter((item) => item.id !== selectedTextId)
+  );
+
+  setSelectedTextId(null);
+}
+
+async function applyTextBoxes() {
+  if (!bytes || textBoxes.length === 0) return;
+
+  try {
+    const pdf = await PDFDocument.load(bytes);
+    const target = pdf.getPage(page);
+
+    const fonts = {
+      regular: await pdf.embedFont(StandardFonts.Helvetica),
+      bold: await pdf.embedFont(StandardFonts.HelveticaBold),
+      italic: await pdf.embedFont(StandardFonts.HelveticaOblique),
+      boldItalic: await pdf.embedFont(StandardFonts.HelveticaBoldOblique),
+    };
+
+    const scale = canvasSize.width / target.getWidth();
+
+    for (const box of textBoxes) {
+      const font =
+        box.bold && box.italic
+          ? fonts.boldItalic
+          : box.bold
+            ? fonts.bold
+            : box.italic
+              ? fonts.italic
+              : fonts.regular;
+
+      const fontSize = box.fontSize / scale;
+      const x = box.x / scale;
+      const y = target.getHeight() - (box.y / scale) - fontSize;
+
+      const hex = box.color.replace("#", "");
+      const red = parseInt(hex.substring(0, 2), 16) / 255;
+      const green = parseInt(hex.substring(2, 4), 16) / 255;
+      const blue = parseInt(hex.substring(4, 6), 16) / 255;
+
+      target.drawText(box.text, {
+        x,
+        y,
+        size: fontSize,
         font,
-        color: rgb(0.12, 0.22, 0.4),
-        maxWidth: target.getWidth() - 96,
+        color: rgb(red, green, blue),
+        maxWidth: box.width / scale,
+        lineHeight: fontSize * 1.2,
+        wordBreaks: [" "],
       });
-    });
-    setAnnotation("");
+
+      if (box.underline) {
+        const textWidth = Math.min(
+          font.widthOfTextAtSize(box.text, fontSize),
+          box.width / scale
+        );
+
+        target.drawLine({
+          start: { x, y: y - 2 },
+          end: { x: x + textWidth, y: y - 2 },
+          thickness: 0.8,
+          color: rgb(red, green, blue),
+        });
+      }
+    }
+
+    const next = new Uint8Array(await pdf.save());
+
+    setBytes(next);
+    setTextBoxes([]);
+    setSelectedTextId(null);
+    setNotice("Text boxes applied to the PDF successfully.");
+  } catch (error) {
+    setNotice(
+      error instanceof Error
+        ? error.message
+        : "Could not apply text boxes."
+    );
   }
+}
 
   async function saveDraft() {
     if (!bytes || !user || !db || !storage) return;
@@ -212,6 +427,8 @@ function App() {
       setFileName(draft.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setTextBoxes([]);
+      setSelectedTextId(null);
       setShowDrafts(false);
       setNotice("");
     } catch (error) {
@@ -346,11 +563,193 @@ function App() {
           <section className="editor">
             <aside className="tool-panel">
               <div className="panel-heading"><span>EDIT TOOLS</span><span className="pill">{pageCount} pages</span></div>
-              <div className="tool-section"><h3>Add text</h3><p>Place text near the top of this page.</p><textarea value={annotation} onChange={(e) => setAnnotation(e.target.value)} placeholder="Type something…" rows={3} /><button className="secondary full" disabled={!annotation.trim()} onClick={() => void addText()}>Add to page</button></div>
+              <div className="tool-section text-editor-tools">
+                <h3>Text editor</h3>
+                <p>Add and position editable text boxes on your PDF page.</p>
+
+                <button className="primary full" onClick={addTextBox}>
+                  ＋ Add text box
+                </button>
+
+                {selectedTextId && (
+                  <>
+                    <label className="editor-label">
+                      Text content
+                      <textarea
+                        rows={4}
+                        value={
+                          textBoxes.find((item) => item.id === selectedTextId)?.text ?? ""
+                        }
+                        onChange={(e) =>
+                          updateTextBox(selectedTextId, { text: e.target.value })
+                        }
+                      />
+                    </label>
+
+                    <label className="editor-label">
+                      Font size
+                      <input
+                        type="number"
+                        min="8"
+                        max="100"
+                        value={
+                          textBoxes.find((item) => item.id === selectedTextId)?.fontSize ?? 24
+                        }
+                        onChange={(e) =>
+                          updateTextBox(selectedTextId, {
+                            fontSize: Math.max(8, Number(e.target.value)),
+                          })
+                        }
+                      />
+                    </label>
+
+                    <label className="editor-label">
+                      Text colour
+                      <input
+                        type="color"
+                        value={
+                          textBoxes.find((item) => item.id === selectedTextId)?.color ??
+                          "#1e293b"
+                        }
+                        onChange={(e) =>
+                          updateTextBox(selectedTextId, { color: e.target.value })
+                        }
+                      />
+                    </label>
+
+                    <div className="format-controls">
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={
+                            textBoxes.find((item) => item.id === selectedTextId)?.bold ?? false
+                          }
+                          onChange={(e) =>
+                            updateTextBox(selectedTextId, { bold: e.target.checked })
+                          }
+                        />
+                        Bold
+                      </label>
+
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={
+                            textBoxes.find((item) => item.id === selectedTextId)?.italic ?? false
+                          }
+                          onChange={(e) =>
+                            updateTextBox(selectedTextId, { italic: e.target.checked })
+                          }
+                        />
+                        Italic
+                      </label>
+
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={
+                            textBoxes.find((item) => item.id === selectedTextId)?.underline ?? false
+                          }
+                          onChange={(e) =>
+                            updateTextBox(selectedTextId, { underline: e.target.checked })
+                          }
+                        />
+                        Underline
+                      </label>
+                    </div>
+
+                    <label className="editor-label">
+                      Alignment
+                      <select
+                        value={
+                          textBoxes.find((item) => item.id === selectedTextId)?.align ?? "left"
+                        }
+                        onChange={(e) =>
+                          updateTextBox(selectedTextId, {
+                            align: e.target.value as TextBox["align"],
+                          })
+                        }
+                      >
+                        <option value="left">Left</option>
+                        <option value="center">Center</option>
+                        <option value="right">Right</option>
+                      </select>
+                    </label>
+
+                    <button className="danger full" onClick={deleteSelectedTextBox}>
+                      Delete selected text box
+                    </button>
+                  </>
+                )}
+
+                {textBoxes.length > 0 && (
+                  <button className="primary full" onClick={() => void applyTextBoxes()}>
+                    Apply text to PDF
+                  </button>
+                )}
+
+                <p className="editor-hint">
+                  Select a text box on the page to edit it. Drag it to move or use its handles
+                  to resize it. Apply your changes before saving or downloading.
+                </p>
+              </div>
               <div className="tool-section"><h3>Organize pages</h3><p>Changes apply to page {page + 1}.</p><div className="button-row"><button className="secondary" disabled={page === 0} onClick={() => void movePage(-1)}>↑ Move up</button><button className="secondary" disabled={page >= pageCount - 1} onClick={() => void movePage(1)}>↓ Move down</button></div><button className="secondary full" onClick={() => void extractPage()}>↗ Extract this page</button><button className="danger full" disabled={pageCount <= 1} onClick={() => void updatePdf((pdf) => { pdf.removePage(page); })}>− Remove this page</button><button className="secondary full" onClick={() => void updatePdf((pdf) => { pdf.addPage(); })}>＋ Add blank page</button></div>
               <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" onClick={() => downloadPdf(bytes, fileName || "edited.pdf")}>↓ Download PDF</button></div>
             </aside>
-            <div className="preview-area"><div className="preview-toolbar"><span>PAGE {page + 1} OF {pageCount}</span><div className="button-row"><button className="icon-button" aria-label="Previous page" disabled={page === 0} onClick={() => setPage(page - 1)}>‹</button><span>{page + 1} / {pageCount}</span><button className="icon-button" aria-label="Next page" disabled={page >= pageCount - 1} onClick={() => setPage(page + 1)}>›</button></div></div><div className="paper-wrap"><canvas ref={canvasRef} /></div></div>
+            
+            <div className="paper-wrap">
+              <div
+                className="pdf-canvas-layer"
+                style={{
+                  width: canvasSize.width || 760,
+                  maxWidth: "100%",
+                }}
+              >
+                <canvas ref={canvasRef} />
+
+                {canvasSize.width > 0 && canvasSize.height > 0 && (
+                  <Stage
+                    width={canvasSize.width}
+                    height={canvasSize.height}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      height: "100%",
+                    }}
+                    onMouseDown={(e) => {
+                      if (e.target === e.target.getStage()) {
+                        setSelectedTextId(null);
+                      }
+                    }}
+                    onTouchStart={(e) => {
+                      if (e.target === e.target.getStage()) {
+                        setSelectedTextId(null);
+                      }
+                    }}
+                  >
+                    <Layer>
+                      {textBoxes.map((item) => (
+                        <EditableTextBox
+                          key={item.id}
+                          item={item}
+                          selected={selectedTextId === item.id}
+                          onSelect={() => setSelectedTextId(item.id)}
+                          onChange={(next) =>
+                            setTextBoxes((current) =>
+                              current.map((box) =>
+                                box.id === next.id ? next : box
+                              )
+                            )
+                          }
+                        />
+                      ))}
+                    </Layer>
+                  </Stage>
+                )}
+              </div>
+            </div>
           </section>
         ) : (
           <section className="welcome-panel"><div className="welcome-copy"><span className="illustration">▤</span><h2>Your documents, thoughtfully organized.</h2><p>Open a PDF to add text, rearrange or remove pages, extract a page, and save your work as a draft.</p><div className="button-row"><button className="primary" onClick={() => fileInputRef.current?.click()}>Choose a PDF</button><button className="secondary" onClick={() => wordInputRef.current?.click()}>Convert a Word file</button></div></div><div className="feature-list"><div><span>✎</span><strong>Make it yours</strong><small>Add text to any page and download the result.</small></div><div><span>▦</span><strong>Stay organized</strong><small>Reorder, extract, add, or remove pages.</small></div><div><span>♡</span><strong>Pick up later</strong><small>Save drafts securely to your account.</small></div></div></section>
