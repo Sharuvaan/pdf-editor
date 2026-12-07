@@ -14,6 +14,8 @@ Paperdesk is a browser-based PDF workspace built with React, TypeScript, PDF.js,
    npm run dev
    ```
 
+   In Windows PowerShell, use `npm.cmd install` and `npm.cmd run dev` if script execution blocks `npm`. Then open the URL printed by Vite (normally `http://localhost:5173`). In VS Code, install dependencies once and press **F5** with the **Launch Edge** configuration to start Vite and open the app.
+
 Email verification is required before the workspace is available. Firebase web configuration is included in the client bundle by design; access control is enforced by Firebase Authentication and the included user-scoped rules. Never put service-account credentials in this app.
 
 ## Publish on GitHub Pages
