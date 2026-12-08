@@ -3,9 +3,7 @@ name: Deploy Paperdesk to GitHub Pages
 
 on:
   push:
-    branches:
-      - main
-      - feature/advanced-pdf-editor
+    branches: [main]
   workflow_dispatch:
 
 permissions:
