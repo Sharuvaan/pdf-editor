@@ -4,12 +4,14 @@ import {
   Layer,
   Group,
   Image as KonvaImage,
+  Ellipse as KonvaEllipse,
+  Line as KonvaLine,
   Text as KonvaText,
   Transformer,
   Rect,
 } from "react-konva";
 import type Konva from "konva";
-import type { ChangeEvent, FormEvent } from "react";
+import type { ChangeEvent, FormEvent, PointerEvent } from "react";
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -35,6 +37,7 @@ import {
   PDFDocument,
   PDFDropdown,
   PDFRadioGroup,
+  PDFSignature,
   PDFTextField,
   StandardFonts,
   rgb,
@@ -44,6 +47,11 @@ import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { jsPDF } from "jspdf";
 import * as mammoth from "mammoth";
 import { auth, db, isFirebaseConfigured, storage } from "./firebase";
+import {
+  addDigitalSignatureField,
+  addNativeMarkup,
+} from "./pdfAnnotations";
+import type { NativeMarkupType } from "./pdfAnnotations";
 
 pdfjs.GlobalWorkerOptions.workerSrc = pdfWorker;
 
@@ -93,7 +101,7 @@ type PdfFormWidget = {
   id: string;
   name: string;
   page: number;
-  type: "dropdown" | "checkbox" | "text" | "radio";
+  type: "dropdown" | "checkbox" | "text" | "radio" | "signature";
   value: string | boolean;
   options: string[];
   option?: string;
@@ -105,8 +113,50 @@ type PdfFormWidget = {
 
 type PdfFormEdit = {
   name: string;
-  type: PdfFormWidget["type"];
+  type: Exclude<PdfFormWidget["type"], "signature">;
   value: string | boolean;
+};
+
+type PendingPdfFormWidget = Omit<PdfFormWidget, "type"> & {
+  type: Exclude<PdfFormWidget["type"], "signature">;
+  viewportTransform: Transform;
+};
+
+type PendingSignatureField = {
+  id: string;
+  name: string;
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewportTransform: Transform;
+};
+
+type PdfMarkup = {
+  id: string;
+  page: number;
+  type: NativeMarkupType;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color: string;
+  text: string;
+  points: number[];
+  viewportTransform: Transform;
+};
+
+type PlacementTool =
+  | Exclude<PdfFormWidget["type"], "signature">
+  | "digitalSignature"
+  | NativeMarkupType
+  | null;
+
+type PlacementGesture = {
+  start: { x: number; y: number };
+  end: { x: number; y: number };
+  points: number[];
 };
 
 type PdfImageItem = {
@@ -633,6 +683,20 @@ function App() {
   const [pdfTextEdits, setPdfTextEdits] = useState<PdfTextEdit[]>([]);
   const [formWidgets, setFormWidgets] = useState<PdfFormWidget[]>([]);
   const [formEdits, setFormEdits] = useState<PdfFormEdit[]>([]);
+  const [newFormWidgets, setNewFormWidgets] = useState<PendingPdfFormWidget[]>([]);
+  const [newSignatureFields, setNewSignatureFields] = useState<PendingSignatureField[]>([]);
+  const [pdfMarkups, setPdfMarkups] = useState<PdfMarkup[]>([]);
+  const [placementTool, setPlacementTool] = useState<PlacementTool>(null);
+  const [annotationColor, setAnnotationColor] = useState("#315ee8");
+  const [annotationText, setAnnotationText] = useState("Note");
+  const [newFieldOptions, setNewFieldOptions] = useState("Option 1, Option 2, Option 3");
+  const [placementPreview, setPlacementPreview] = useState<{
+    type: PlacementTool;
+    start: { x: number; y: number };
+    end: { x: number; y: number };
+    points: number[];
+  } | null>(null);
+  const placementGestureRef = useRef<PlacementGesture | null>(null);
   const [imageItems, setImageItems] = useState<PdfImageItem[]>([]);
   const [imageEdits, setImageEdits] = useState<PdfImageEdit[]>([]);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
@@ -781,6 +845,10 @@ function App() {
           type = "radio";
           value = field.getSelected() ?? "";
           options = field.getOptions();
+        } else if (field instanceof PDFSignature) {
+          type = "signature";
+          value = "";
+          options = [];
         } else {
           continue;
         }
@@ -945,6 +1013,11 @@ function App() {
       setSelectedPdfTextId(null);
       setFormEdits([]);
       setFormWidgets([]);
+      setNewFormWidgets([]);
+      setNewSignatureFields([]);
+      setPdfMarkups([]);
+      setPlacementTool(null);
+      setPlacementPreview(null);
       setImageItems([]);
       setImageEdits([]);
       setSelectedImageId(null);
@@ -968,6 +1041,11 @@ function App() {
     setPdfTextEdits([]);
     setFormWidgets([]);
     setFormEdits([]);
+    setNewFormWidgets([]);
+    setNewSignatureFields([]);
+    setPdfMarkups([]);
+    setPlacementTool(null);
+    setPlacementPreview(null);
     setImageItems([]);
     setImageEdits([]);
     setSelectedImageId(null);
@@ -1094,13 +1172,195 @@ function updatePdfTextEdit(next: PdfTextEdit) {
 }
 
 function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
+  if (widget.type === "signature") return;
+  const type = widget.type;
   setFormEdits((current) => {
     const existing = current.some((edit) => edit.name === widget.name);
-    const next = { name: widget.name, type: widget.type, value };
+    const next = { name: widget.name, type, value };
     return existing
       ? current.map((edit) => edit.name === widget.name ? next : edit)
       : [...current, next];
   });
+}
+
+function getPlacementPoint(event: PointerEvent<HTMLDivElement>) {
+  const bounds = event.currentTarget.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(canvasSize.width, (event.clientX - bounds.left) * canvasSize.width / bounds.width)),
+    y: Math.max(0, Math.min(canvasSize.height, (event.clientY - bounds.top) * canvasSize.height / bounds.height)),
+  };
+}
+
+function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
+  if (!type || canvasSize.width <= 0 || canvasSize.height <= 0) return;
+  const options = newFieldOptions.split(",").map((option) => option.trim()).filter(Boolean);
+  const defaultSize: Record<string, [number, number]> = {
+    dropdown: [170, 30],
+    text: [170, 30],
+    checkbox: [22, 22],
+    radio: [94, 22],
+    digitalSignature: [190, 52],
+    freeText: [170, 48],
+    stickyNote: [28, 28],
+    highlight: [120, 22],
+    underline: [120, 18],
+    strikeout: [120, 18],
+    rectangle: [100, 54],
+    ellipse: [100, 54],
+    line: [100, 2],
+    arrow: [100, 2],
+    stamp: [100, 38],
+    inkSignature: [140, 50],
+  };
+  let x = Math.min(gesture.start.x, gesture.end.x);
+  let y = Math.min(gesture.start.y, gesture.end.y);
+  let width = Math.abs(gesture.end.x - gesture.start.x);
+  let height = Math.abs(gesture.end.y - gesture.start.y);
+  if (type === "line" || type === "arrow" || type === "inkSignature") {
+    const xs = gesture.points.filter((_, index) => index % 2 === 0);
+    const ys = gesture.points.filter((_, index) => index % 2 === 1);
+    if (xs.length > 0 && ys.length > 0) {
+      x = Math.min(...xs);
+      y = Math.min(...ys);
+      width = Math.max(1, Math.max(...xs) - x);
+      height = Math.max(1, Math.max(...ys) - y);
+    }
+  } else if (width < 5 || height < 5) {
+    [width, height] = defaultSize[type] ?? [100, 40];
+    x = Math.min(x, Math.max(0, canvasSize.width - width));
+    y = Math.min(y, Math.max(0, canvasSize.height - height));
+  }
+  width = Math.max(1, Math.min(width, canvasSize.width - x));
+  height = Math.max(1, Math.min(height, canvasSize.height - y));
+  const id = crypto.randomUUID();
+
+  if (type === "dropdown" || type === "text" || type === "checkbox" || type === "radio") {
+    if (type === "dropdown" && options.length < 2) {
+      setNotice("Enter at least two comma-separated choices for the new dropdown.");
+      return;
+    }
+    if (type === "radio" && options.length < 2) {
+      setNotice("Enter at least two comma-separated choices for the new radio group.");
+      return;
+    }
+    const name = `Paperdesk_${type}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    if (type === "radio") {
+      const radioOptions = options;
+      const optionWidth = Math.min(22, width / radioOptions.length);
+      setNewFormWidgets((current) => [
+        ...current,
+        ...radioOptions.map((option, index) => ({
+          id: `${id}-${index}`,
+          name,
+          page,
+          type,
+          value: "",
+          options: radioOptions,
+          option,
+          x: x + index * (width / radioOptions.length),
+          y,
+          width: optionWidth,
+          height: Math.min(height, 22),
+          viewportTransform: pageViewportTransform,
+        })),
+      ]);
+    } else {
+      setNewFormWidgets((current) => [
+        ...current,
+        {
+          id,
+          name,
+          page,
+          type,
+          value: type === "checkbox" ? false : "",
+          options: type === "dropdown" ? options : [],
+          x,
+          y,
+          width,
+          height,
+          viewportTransform: pageViewportTransform,
+        },
+      ]);
+    }
+    setPlacementTool(null);
+    setNotice("");
+    return;
+  }
+
+  if (type === "digitalSignature") {
+    setNewSignatureFields((current) => [...current, {
+      id,
+      name: `Paperdesk_Signature_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      page,
+      x,
+      y,
+      width,
+      height,
+      viewportTransform: pageViewportTransform,
+    }]);
+    setPlacementTool(null);
+    return;
+  }
+
+  if (type === "inkSignature" && gesture.points.length < 4) {
+    setNotice("Draw a signature stroke on the page.");
+    return;
+  }
+  setPdfMarkups((current) => [...current, {
+    id,
+    page,
+    type,
+    x,
+    y,
+    width,
+    height,
+    color: annotationColor,
+    text: annotationText,
+    points: gesture.points,
+    viewportTransform: pageViewportTransform,
+  }]);
+  setPlacementTool(null);
+}
+
+function startPlacement(event: PointerEvent<HTMLDivElement>) {
+  if (!placementTool) return;
+  event.preventDefault();
+  event.currentTarget.setPointerCapture(event.pointerId);
+  const point = getPlacementPoint(event);
+  const gesture = { start: point, end: point, points: [point.x, point.y] };
+  placementGestureRef.current = gesture;
+  setPlacementPreview({ type: placementTool, ...gesture });
+}
+
+function movePlacement(event: PointerEvent<HTMLDivElement>) {
+  const gesture = placementGestureRef.current;
+  if (!gesture) return;
+  const point = getPlacementPoint(event);
+  const points = [...gesture.points];
+  if (
+    placementTool === "inkSignature" &&
+    Math.hypot(point.x - points[points.length - 2], point.y - points[points.length - 1]) >= 2
+  ) {
+    points.push(point.x, point.y);
+  }
+  const next = { ...gesture, end: point, points };
+  placementGestureRef.current = next;
+  setPlacementPreview({ type: placementTool, ...next });
+}
+
+function finishPlacement(event: PointerEvent<HTMLDivElement>) {
+  const gesture = placementGestureRef.current;
+  if (!gesture) return;
+  const point = getPlacementPoint(event);
+  const finalGesture = { ...gesture, end: point };
+  if (placementTool === "inkSignature") {
+    finalGesture.points = [...gesture.points, point.x, point.y];
+  } else if (placementTool === "line" || placementTool === "arrow") {
+    finalGesture.points = [gesture.start.x, gesture.start.y, point.x, point.y];
+  }
+  placementGestureRef.current = null;
+  setPlacementPreview(null);
+  placePdfItem(placementTool, finalGesture);
 }
 
 function updateImageEdit(item: PdfImageEdit) {
@@ -1284,8 +1544,115 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
       }
     }
 
+    const form = pdf.getForm();
+    const radioGroups = new Map<string, PendingPdfFormWidget[]>();
+    for (const widget of newFormWidgets) {
+      if (widget.type === "radio") {
+        const group = radioGroups.get(widget.name) ?? [];
+        group.push(widget);
+        radioGroups.set(widget.name, group);
+        continue;
+      }
+
+      const targetPage = pdf.getPage(widget.page);
+      const rect = viewportRectToPdf(
+        { x: widget.x, y: widget.y, width: widget.width, height: widget.height },
+        widget.viewportTransform
+      );
+      if (widget.type === "dropdown") {
+        const field = form.createDropdown(widget.name);
+        field.addOptions(widget.options);
+        field.addToPage(targetPage, {
+          ...rect,
+          font: fonts.regular,
+          borderColor: rgb(0.19, 0.36, 0.91),
+          backgroundColor: rgb(1, 1, 1),
+        });
+      } else if (widget.type === "text") {
+        const field = form.createTextField(widget.name);
+        field.addToPage(targetPage, {
+          ...rect,
+          font: fonts.regular,
+          borderColor: rgb(0.19, 0.36, 0.91),
+          backgroundColor: rgb(1, 1, 1),
+        });
+      } else if (widget.type === "checkbox") {
+        const field = form.createCheckBox(widget.name);
+        field.addToPage(targetPage, {
+          ...rect,
+          borderColor: rgb(0.19, 0.36, 0.91),
+          backgroundColor: rgb(1, 1, 1),
+        });
+      }
+    }
+
+    for (const [name, widgets] of radioGroups) {
+      const field = form.createRadioGroup(name);
+      for (const widget of widgets) {
+        const targetPage = pdf.getPage(widget.page);
+        const rect = viewportRectToPdf(
+          { x: widget.x, y: widget.y, width: widget.width, height: widget.height },
+          widget.viewportTransform
+        );
+        field.addOptionToPage(widget.option!, targetPage, {
+          ...rect,
+          borderColor: rgb(0.19, 0.36, 0.91),
+          backgroundColor: rgb(1, 1, 1),
+        });
+      }
+    }
+
+    for (const signatureField of newSignatureFields) {
+      const rect = viewportRectToPdf(
+        {
+          x: signatureField.x,
+          y: signatureField.y,
+          width: signatureField.width,
+          height: signatureField.height,
+        },
+        signatureField.viewportTransform
+      );
+      addDigitalSignatureField(pdf, pdf.getPage(signatureField.page), signatureField.name, rect);
+    }
+
+    const viewportPointToPdf = (x: number, y: number, transform: Transform) => {
+      const point = viewportRectToPdf({ x, y, width: 0, height: 0 }, transform);
+      return [point.x, point.y];
+    };
+    for (const markup of pdfMarkups) {
+      const rect = viewportRectToPdf(
+        { x: markup.x, y: markup.y, width: markup.width, height: markup.height },
+        markup.viewportTransform
+      );
+      const points: number[] = [];
+      for (let index = 0; index < markup.points.length; index += 2) {
+        points.push(
+          ...viewportPointToPdf(
+            markup.points[index],
+            markup.points[index + 1],
+            markup.viewportTransform
+          )
+        );
+      }
+      const quadPoints = [
+        ...viewportPointToPdf(markup.x, markup.y, markup.viewportTransform),
+        ...viewportPointToPdf(markup.x + markup.width, markup.y, markup.viewportTransform),
+        ...viewportPointToPdf(markup.x, markup.y + markup.height, markup.viewportTransform),
+        ...viewportPointToPdf(
+          markup.x + markup.width,
+          markup.y + markup.height,
+          markup.viewportTransform
+        ),
+      ];
+      addNativeMarkup(
+        pdf,
+        pdf.getPage(markup.page),
+        { ...markup, points, quadPoints },
+        rect
+      );
+    }
+
     if (formEdits.length > 0) {
-      const form = pdf.getForm();
       for (const edit of formEdits) {
         const field = form.getField(edit.name);
         if (edit.type === "dropdown" && field instanceof PDFDropdown) {
@@ -1378,6 +1745,11 @@ function clearPendingDocumentEdits() {
   setPdfTextEdits([]);
   setSelectedPdfTextId(null);
   setFormEdits([]);
+  setNewFormWidgets([]);
+  setNewSignatureFields([]);
+  setPdfMarkups([]);
+  setPlacementTool(null);
+  setPlacementPreview(null);
   setImageEdits([]);
   setSelectedImageId(null);
 }
@@ -1461,6 +1833,9 @@ async function downloadWithSettings() {
       setSelectedPdfTextId(null);
       setFormEdits([]);
       setFormWidgets([]);
+      setNewFormWidgets([]);
+      setNewSignatureFields([]);
+      setPdfMarkups([]);
       setImageItems([]);
       setImageEdits([]);
       setSelectedImageId(null);
@@ -1554,6 +1929,9 @@ async function downloadWithSettings() {
       setSelectedPdfTextId(null);
       setFormEdits([]);
       setFormWidgets([]);
+      setNewFormWidgets([]);
+      setNewSignatureFields([]);
+      setPdfMarkups([]);
       setImageItems([]);
       setImageEdits([]);
       setSelectedImageId(null);
@@ -1577,12 +1955,38 @@ async function downloadWithSettings() {
   );
   const selectedImageEdit = imageEdits.find((edit) => edit.id === selectedImageId);
   const selectedImage = imageItems.find((item) => item.id === selectedImageId);
+  const pageFormWidgets = [
+    ...formWidgets,
+    ...newFormWidgets.filter((widget) => widget.page === page),
+  ];
+  const editableFormWidgets = pageFormWidgets.filter((widget) => widget.type !== "signature");
   const hasPendingImageChanges = imageEdits.some((edit) => !edit.deleted);
   const hasPendingDocumentChanges =
     textBoxes.length > 0 ||
     pdfTextEdits.length > 0 ||
     formEdits.length > 0 ||
-    imageEdits.length > 0;
+    imageEdits.length > 0 ||
+    newFormWidgets.length > 0 ||
+    newSignatureFields.length > 0 ||
+    pdfMarkups.length > 0;
+  const placementTools: Array<{ type: Exclude<PlacementTool, null>; label: string }> = [
+    { type: "dropdown", label: "Dropdown" },
+    { type: "text", label: "Text field" },
+    { type: "checkbox", label: "Checkbox" },
+    { type: "radio", label: "Radio group" },
+    { type: "freeText", label: "Free text" },
+    { type: "stickyNote", label: "Sticky note" },
+    { type: "highlight", label: "Highlight" },
+    { type: "underline", label: "Underline" },
+    { type: "strikeout", label: "Strikeout" },
+    { type: "rectangle", label: "Rectangle" },
+    { type: "ellipse", label: "Ellipse" },
+    { type: "line", label: "Line" },
+    { type: "arrow", label: "Arrow" },
+    { type: "stamp", label: "Draft stamp" },
+    { type: "inkSignature", label: "Ink signature" },
+    { type: "digitalSignature", label: "Signature field" },
+  ];
 
   if (!authReady) return <main className="center-screen">Loading Paperdesk…</main>;
   if (!user?.emailVerified) {
@@ -1687,12 +2091,12 @@ async function downloadWithSettings() {
                   </>
                 )}
 
-                {formWidgets.length > 0 && (
+                {editableFormWidgets.length > 0 && (
                   <div className="tool-section">
                     <h3>Interactive PDF fields</h3>
-                    <p>Update dropdowns and checkboxes in the uploaded form.</p>
+                    <p>Edit supported fields directly in the page preview or here.</p>
                     {Array.from(new Map(
-                      formWidgets.map((widget) => [widget.name, widget])
+                      editableFormWidgets.map((widget) => [widget.name, widget])
                     ).values()).map((widget) => {
                       const edit = formEdits.find((item) => item.name === widget.name);
                       const value = edit?.value ?? widget.value;
@@ -1748,6 +2152,93 @@ async function downloadWithSettings() {
                     })}
                   </div>
                 )}
+
+                <div className="tool-section">
+                  <h3>Fields & annotations</h3>
+                  <p>Select a tool, then click or drag on the PDF to place it.</p>
+                  <div className="placement-tool-grid">
+                    {placementTools.map((tool) => (
+                      <button
+                        key={tool.type}
+                        className={placementTool === tool.type ? "primary" : "secondary"}
+                        aria-pressed={placementTool === tool.type}
+                        onClick={() => {
+                          setPlacementTool((current) => current === tool.type ? null : tool.type);
+                          setPlacementPreview(null);
+                          placementGestureRef.current = null;
+                        }}
+                      >
+                        {tool.label}
+                      </button>
+                    ))}
+                  </div>
+                  {placementTool && (
+                    <button className="secondary full" onClick={() => {
+                      setPlacementTool(null);
+                      setPlacementPreview(null);
+                      placementGestureRef.current = null;
+                    }}>
+                      Cancel placement
+                    </button>
+                  )}
+                  <label className="editor-label">
+                    New dropdown/radio choices
+                    <input
+                      value={newFieldOptions}
+                      onChange={(event) => setNewFieldOptions(event.target.value)}
+                      placeholder="Choice 1, Choice 2"
+                    />
+                  </label>
+                  <label className="editor-label">
+                    Annotation text
+                    <input
+                      value={annotationText}
+                      onChange={(event) => setAnnotationText(event.target.value)}
+                    />
+                  </label>
+                  <label className="editor-label">
+                    Annotation colour
+                    <input
+                      type="color"
+                      value={annotationColor}
+                      onChange={(event) => setAnnotationColor(event.target.value)}
+                    />
+                  </label>
+                  {(newFormWidgets.length > 0 || newSignatureFields.length > 0 || pdfMarkups.length > 0) && (
+                    <div className="pending-pdf-items">
+                      {Array.from(new Set(newFormWidgets.map((widget) => widget.name))).map((name) => (
+                        <div key={name}>
+                          <span>{name}</span>
+                          <button
+                            aria-label={`Remove ${name}`}
+                            onClick={() => {
+                              setNewFormWidgets((current) => current.filter((widget) => widget.name !== name));
+                              setFormEdits((current) => current.filter((edit) => edit.name !== name));
+                            }}
+                          >×</button>
+                        </div>
+                      ))}
+                      {newSignatureFields.map((field) => (
+                        <div key={field.id}>
+                          <span>{field.name}</span>
+                          <button
+                            aria-label={`Remove ${field.name}`}
+                            onClick={() => setNewSignatureFields((current) => current.filter((item) => item.id !== field.id))}
+                          >×</button>
+                        </div>
+                      ))}
+                      {pdfMarkups.map((markup) => (
+                        <div key={markup.id}>
+                          <span>{placementTools.find((tool) => tool.type === markup.type)?.label ?? markup.type}</span>
+                          <button
+                            aria-label={`Remove ${markup.type} annotation`}
+                            onClick={() => setPdfMarkups((current) => current.filter((item) => item.id !== markup.id))}
+                          >×</button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
                 <div className="tool-section">
                   <h3>Images</h3>
@@ -1893,6 +2384,11 @@ async function downloadWithSettings() {
 
             <div className="preview-area">
               <div className="preview-toolbar">
+                {sidebarCollapsed && (
+                  <button className="secondary sidebar-open" onClick={() => setSidebarCollapsed(false)}>
+                    Show editing tools
+                  </button>
+                )}
                 <div className="page-controls">
                   <button className="icon-button" aria-label="Previous page" disabled={page <= 0} onClick={() => setPage((current) => Math.max(0, current - 1))}>‹</button>
                   <span>PAGE {page + 1} OF {pageCount}</span>
@@ -1974,61 +2470,6 @@ async function downloadWithSettings() {
                           </Fragment>
                         );
                       })}
-                      {formWidgets.map((widget) => {
-                        const edit = formEdits.find((item) => item.name === widget.name);
-                        const value = edit?.value ?? widget.value;
-                        const hasEdit = Boolean(edit);
-                        return (
-                          <Fragment key={`form-${widget.id}`}>
-                            <Rect
-                              x={widget.x}
-                              y={widget.y}
-                              width={widget.width}
-                              height={widget.height}
-                              fill={hasEdit ? "white" : "rgba(49, 94, 232, 0.025)"}
-                              stroke="rgba(49, 94, 232, 0.45)"
-                              strokeWidth={0.8}
-                              listening={false}
-                            />
-                            {hasEdit && (widget.type === "dropdown" || widget.type === "text") && typeof value === "string" && (
-                              <KonvaText
-                                x={widget.x + 3}
-                                y={widget.y + 2}
-                                width={Math.max(0, widget.width - 6)}
-                                height={Math.max(0, widget.height - 4)}
-                                text={value}
-                                fontSize={Math.max(8, Math.min(12, widget.height * 0.7))}
-                                fill="#263247"
-                                listening={false}
-                              />
-                            )}
-                            {hasEdit && widget.type === "checkbox" && value === true && (
-                              <KonvaText
-                                x={widget.x + 1}
-                                y={widget.y - 1}
-                                width={widget.width}
-                                height={widget.height}
-                                text="✓"
-                                fontSize={Math.max(8, widget.height)}
-                                fill="#263247"
-                                listening={false}
-                              />
-                            )}
-                            {hasEdit && widget.type === "radio" && value === widget.option && (
-                              <KonvaText
-                                x={widget.x + 1}
-                                y={widget.y - 1}
-                                width={widget.width}
-                                height={widget.height}
-                                text="●"
-                                fontSize={Math.max(7, widget.height * 0.6)}
-                                fill="#263247"
-                                listening={false}
-                              />
-                            )}
-                          </Fragment>
-                        );
-                      })}
                       {imageItems.map((item) => {
                         const edit = imageEdits.find((candidate) => candidate.id === item.id);
                         const current = edit ?? { ...item, isNew: false, deleted: false };
@@ -2096,8 +2537,239 @@ async function downloadWithSettings() {
                           }
                         />
                       ))}
+                      {pdfMarkups.filter((item) => item.page === page).map((markup) => {
+                        const points = markup.points;
+                        if (markup.type === "inkSignature") {
+                          return (
+                            <KonvaLine
+                              key={markup.id}
+                              points={points}
+                              stroke={markup.color}
+                              strokeWidth={3}
+                              lineCap="round"
+                              lineJoin="round"
+                              listening={false}
+                            />
+                          );
+                        }
+                        if (markup.type === "line" || markup.type === "arrow") {
+                          const x1 = points[0] ?? markup.x;
+                          const y1 = points[1] ?? markup.y;
+                          const x2 = points[2] ?? markup.x + markup.width;
+                          const y2 = points[3] ?? markup.y + markup.height;
+                          const angle = Math.atan2(y2 - y1, x2 - x1);
+                          return (
+                            <Fragment key={markup.id}>
+                              <KonvaLine
+                                points={[x1, y1, x2, y2]}
+                                stroke={markup.color}
+                                strokeWidth={2}
+                                listening={false}
+                              />
+                              {markup.type === "arrow" && (
+                                <KonvaLine
+                                  points={[
+                                    x2 - 11 * Math.cos(angle - Math.PI / 6),
+                                    y2 - 11 * Math.sin(angle - Math.PI / 6),
+                                    x2,
+                                    y2,
+                                    x2 - 11 * Math.cos(angle + Math.PI / 6),
+                                    y2 - 11 * Math.sin(angle + Math.PI / 6),
+                                  ]}
+                                  stroke={markup.color}
+                                  strokeWidth={2}
+                                  listening={false}
+                                />
+                              )}
+                            </Fragment>
+                          );
+                        }
+                        if (markup.type === "rectangle") {
+                          return (
+                            <Rect
+                              key={markup.id}
+                              x={markup.x}
+                              y={markup.y}
+                              width={markup.width}
+                              height={markup.height}
+                              stroke={markup.color}
+                              strokeWidth={2}
+                              listening={false}
+                            />
+                          );
+                        }
+                        if (markup.type === "ellipse") {
+                          return (
+                            <KonvaEllipse
+                              key={markup.id}
+                              x={markup.x + markup.width / 2}
+                              y={markup.y + markup.height / 2}
+                              radiusX={markup.width / 2}
+                              radiusY={markup.height / 2}
+                              stroke={markup.color}
+                              strokeWidth={2}
+                              listening={false}
+                            />
+                          );
+                        }
+                        if (markup.type === "highlight" || markup.type === "underline" || markup.type === "strikeout") {
+                          return (
+                            <Rect
+                              key={markup.id}
+                              x={markup.x}
+                              y={markup.type === "highlight" ? markup.y : markup.y + markup.height * (markup.type === "underline" ? 0.88 : 0.48)}
+                              width={markup.width}
+                              height={markup.type === "highlight" ? markup.height : 2}
+                              fill={markup.color}
+                              opacity={markup.type === "highlight" ? 0.32 : 1}
+                              listening={false}
+                            />
+                          );
+                        }
+                        return (
+                          <Fragment key={markup.id}>
+                            {markup.type === "stickyNote" && (
+                              <Rect
+                                x={markup.x}
+                                y={markup.y}
+                                width={markup.width}
+                                height={markup.height}
+                                fill="#fff5c2"
+                                stroke={markup.color}
+                                strokeWidth={1}
+                                listening={false}
+                              />
+                            )}
+                            <KonvaText
+                              x={markup.x}
+                              y={markup.y}
+                              width={markup.width}
+                              height={markup.height}
+                              text={markup.type === "stamp" ? "DRAFT" : markup.text}
+                              fontSize={markup.type === "stamp" ? 18 : 13}
+                              fontStyle={markup.type === "stamp" ? "bold" : "normal"}
+                              fill={markup.color}
+                              padding={4}
+                              listening={false}
+                            />
+                          </Fragment>
+                        );
+                      })}
+                      {newSignatureFields.filter((field) => field.page === page).map((field) => (
+                        <Fragment key={field.id}>
+                          <Rect
+                            x={field.x}
+                            y={field.y}
+                            width={field.width}
+                            height={field.height}
+                            stroke="#315ee8"
+                            dash={[6, 3]}
+                            strokeWidth={1.5}
+                            listening={false}
+                          />
+                          <KonvaText
+                            x={field.x + 5}
+                            y={field.y + 5}
+                            text="Signature"
+                            fontSize={12}
+                            fill="#315ee8"
+                            listening={false}
+                          />
+                        </Fragment>
+                      ))}
                     </Layer>
                   </Stage>
+                )}
+              </div>
+              <div
+                className={`pdf-form-overlay${placementTool ? " is-placing" : ""}`}
+                aria-label="Interactive PDF fields"
+                onPointerDown={startPlacement}
+                onPointerMove={movePlacement}
+                onPointerUp={finishPlacement}
+              >
+                {pageFormWidgets.map((widget) => {
+                  const edit = formEdits.find((item) => item.name === widget.name);
+                  const value = edit?.value ?? widget.value;
+                  const position = {
+                    left: `${(widget.x / canvasSize.width) * 100}%`,
+                    top: `${(widget.y / canvasSize.height) * 100}%`,
+                    width: `${(widget.width / canvasSize.width) * 100}%`,
+                    height: `${(widget.height / canvasSize.height) * 100}%`,
+                  };
+                  if (widget.type === "signature") {
+                    return (
+                      <div
+                        key={widget.id}
+                        className="pdf-form-control pdf-signature-control"
+                        aria-label={widget.name}
+                        title={`${widget.name}: sign using another PDF app`}
+                        style={position}
+                      >
+                        Signature
+                      </div>
+                    );
+                  }
+                  if (widget.type === "dropdown") {
+                    return (
+                      <select
+                        key={widget.id}
+                        className="pdf-form-control"
+                        aria-label={widget.name}
+                        title={widget.name}
+                        style={position}
+                        value={typeof value === "string" ? value : ""}
+                        onChange={(event) => updateFormValue(widget, event.target.value)}
+                      >
+                        {!value && <option value="">Select…</option>}
+                        {widget.options.map((option) => (
+                          <option key={option} value={option}>{option}</option>
+                        ))}
+                      </select>
+                    );
+                  }
+                  if (widget.type === "text") {
+                    return (
+                      <input
+                        key={widget.id}
+                        className="pdf-form-control"
+                        aria-label={widget.name}
+                        title={widget.name}
+                        style={position}
+                        value={typeof value === "string" ? value : ""}
+                        onChange={(event) => updateFormValue(widget, event.target.value)}
+                      />
+                    );
+                  }
+                  return (
+                    <input
+                      key={widget.id}
+                      className={`pdf-form-control pdf-form-control-choice${widget.type === "radio" ? " pdf-form-control-radio" : ""}`}
+                      type={widget.type === "checkbox" ? "checkbox" : "radio"}
+                      aria-label={widget.type === "radio" ? `${widget.name}: ${widget.option}` : widget.name}
+                      title={widget.type === "radio" ? `${widget.name}: ${widget.option}` : widget.name}
+                      name={widget.name}
+                      style={position}
+                      checked={widget.type === "checkbox"
+                        ? value === true
+                        : value === widget.option}
+                      onChange={(event) => updateFormValue(
+                        widget,
+                        widget.type === "checkbox" ? event.target.checked : widget.option ?? ""
+                      )}
+                    />
+                  );
+                })}
+                {placementPreview && (
+                  <div
+                    className="placement-hint"
+                    style={{
+                      left: `${(Math.min(placementPreview.start.x, placementPreview.end.x) / canvasSize.width) * 100}%`,
+                      top: `${(Math.min(placementPreview.start.y, placementPreview.end.y) / canvasSize.height) * 100}%`,
+                      width: `${(Math.max(1, Math.abs(placementPreview.end.x - placementPreview.start.x)) / canvasSize.width) * 100}%`,
+                      height: `${(Math.max(1, Math.abs(placementPreview.end.y - placementPreview.start.y)) / canvasSize.height) * 100}%`,
+                    }}
+                  />
                 )}
               </div>
               </div>
