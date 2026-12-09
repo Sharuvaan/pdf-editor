@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Stage, Layer, Text as KonvaText, Transformer } from "react-konva";
+import {
+  Stage,
+  Layer,
+  Text as KonvaText,
+  Transformer,
+  Rect,
+} from "react-konva";
 import type Konva from "konva";
 import type { ChangeEvent, FormEvent } from "react";
 import {
@@ -50,6 +56,23 @@ type TextBox = {
   italic: boolean;
   underline: boolean;
   align: "left" | "center" | "right";
+};
+
+type PdfTextItem = {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontSize: number;
+  scale: number;
+  baseline: number;
+};
+
+type PdfTextEdit = PdfTextItem & {
+  page: number;
+  replacement: string;
 };
 
 function EditableTextBox({
@@ -161,6 +184,9 @@ function App() {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [textBoxes, setTextBoxes] = useState<TextBox[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [pdfTextItems, setPdfTextItems] = useState<PdfTextItem[]>([]);
+  const [selectedPdfTextId, setSelectedPdfTextId] = useState<string | null>(null);
+  const [pdfTextEdits, setPdfTextEdits] = useState<PdfTextEdit[]>([]);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [showDrafts, setShowDrafts] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -190,6 +216,66 @@ function App() {
       const base = pdfPage.getViewport({ scale: 1 });
       const scale = Math.min(1.35, 760 / base.width, 760 / base.height);
       const viewport = pdfPage.getViewport({ scale });
+      // Extract selectable text from the current PDF page.
+      const textContent = await pdfPage.getTextContent();
+
+      const extractedText: PdfTextItem[] = textContent.items.flatMap(
+        (rawItem, index) => {
+          // Ignore non-text PDF content and empty text.
+          if (!("str" in rawItem) || !rawItem.str.trim()) {
+            return [];
+          }
+
+          const item = rawItem;
+          const transform = item.transform;
+
+          // First version: skip rotated text to avoid inaccurate selection boxes.
+          if (
+            Math.abs(transform[1]) > 0.001 ||
+            Math.abs(transform[2]) > 0.001
+          ) {
+            return [];
+          }
+
+          const style = textContent.styles[item.fontName];
+
+          const ascent = (style?.ascent ?? 0.8) * item.height;
+          const descent = Math.abs(style?.descent ?? -0.2) * item.height;
+
+          const rectangle = viewport.convertToViewportRectangle([
+            transform[4],
+            transform[5] - descent,
+            transform[4] + item.width,
+            transform[5] + ascent,
+          ]);
+
+          const x = Math.min(rectangle[0], rectangle[2]);
+          const y = Math.min(rectangle[1], rectangle[3]);
+          const width = Math.abs(rectangle[2] - rectangle[0]);
+          const height = Math.abs(rectangle[3] - rectangle[1]);
+
+          if (width < 2 || height < 2) {
+            return [];
+          }
+
+          return [{
+            id: `${page}-${index}`,
+            text: item.str,
+            x,
+            y,
+            width,
+            height,
+            fontSize: item.height,
+            scale: viewport.scale,
+            baseline: transform[5],
+          }];
+        }
+      );
+
+      if (cancelled) return;
+
+      setPdfTextItems(extractedText);
+      setSelectedPdfTextId(null);
       const canvas = canvasRef.current;
       canvas.width = viewport.width;
       canvas.height = viewport.height;
@@ -257,6 +343,8 @@ function App() {
       setPage(0);
       setTextBoxes([]);
       setSelectedTextId(null);
+      setPdfTextEdits([]);
+      setSelectedPdfTextId(null);
       setShowDrafts(false);
       setNotice("");
     } catch (error) {
@@ -266,6 +354,10 @@ function App() {
 
   async function updatePdf(edit: (pdf: PDFDocument) => void | Promise<void>) {
     if (!bytes) return;
+    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
+      setNotice("Apply pending text changes before organizing pages.");
+      return;
+    }
     try {
       const pdf = await PDFDocument.load(bytes);
       await edit(pdf);
@@ -281,6 +373,7 @@ function App() {
 
   function addTextBox() {
   const id = crypto.randomUUID();
+    setSelectedPdfTextId(null);
 
   const newBox: TextBox = {
     id,
@@ -318,12 +411,40 @@ function deleteSelectedTextBox() {
   setSelectedTextId(null);
 }
 
-async function applyTextBoxes() {
-  if (!bytes || textBoxes.length === 0) return;
+function selectPdfText(item: PdfTextItem) {
+  setSelectedPdfTextId(item.id);
+  setSelectedTextId(null);
+}
+
+function updateSelectedPdfText(replacement: string) {
+  if (!selectedPdfTextId) return;
+  const item = pdfTextItems.find((candidate) => candidate.id === selectedPdfTextId);
+  if (!item) return;
+
+  setPdfTextEdits((current) => {
+    if (replacement === item.text) {
+      return current.filter(
+        (edit) => edit.id !== selectedPdfTextId || edit.page !== page
+      );
+    }
+    const existing = current.some(
+      (edit) => edit.id === selectedPdfTextId && edit.page === page
+    );
+    return existing
+      ? current.map((edit) =>
+          edit.id === selectedPdfTextId && edit.page === page
+            ? { ...edit, replacement }
+            : edit
+        )
+      : [...current, { ...item, page, replacement }];
+  });
+}
+
+async function applyTextChanges() {
+  if (!bytes || (textBoxes.length === 0 && pdfTextEdits.length === 0)) return;
 
   try {
     const pdf = await PDFDocument.load(bytes);
-    const target = pdf.getPage(page);
 
     const fonts = {
       regular: await pdf.embedFont(StandardFonts.Helvetica),
@@ -332,6 +453,39 @@ async function applyTextBoxes() {
       boldItalic: await pdf.embedFont(StandardFonts.HelveticaBoldOblique),
     };
 
+    for (const edit of pdfTextEdits) {
+      const target = pdf.getPage(edit.page);
+      const fontSize = Math.max(4, edit.fontSize);
+      const scale = edit.scale;
+      const x = edit.x / scale;
+      const y = target.getHeight() - (edit.y + edit.height) / scale;
+      const width = edit.width / scale;
+      const height = edit.height / scale;
+
+      target.drawRectangle({
+        x: x - 1,
+        y: y - 1,
+        width: width + 2,
+        height: height + 2,
+        color: rgb(1, 1, 1),
+      });
+
+      if (edit.replacement) {
+        const textWidth = fonts.regular.widthOfTextAtSize(edit.replacement, fontSize);
+        const fittedFontSize = textWidth > width
+          ? fontSize * width / textWidth
+          : fontSize;
+        target.drawText(edit.replacement, {
+          x,
+          y: edit.baseline,
+          size: fittedFontSize,
+          font: fonts.regular,
+          color: rgb(0, 0, 0),
+        });
+      }
+    }
+
+    const target = pdf.getPage(page);
     const scale = canvasSize.width / target.getWidth();
 
     for (const box of textBoxes) {
@@ -384,18 +538,24 @@ async function applyTextBoxes() {
     setBytes(next);
     setTextBoxes([]);
     setSelectedTextId(null);
-    setNotice("Text boxes applied to the PDF successfully.");
+    setPdfTextEdits([]);
+    setSelectedPdfTextId(null);
+    setNotice("Text changes applied to the PDF.");
   } catch (error) {
     setNotice(
       error instanceof Error
         ? error.message
-        : "Could not apply text boxes."
+        : "Could not apply text changes."
     );
   }
 }
 
   async function saveDraft() {
     if (!bytes || !user || !db || !storage) return;
+    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
+      setNotice("Apply pending text changes before saving this draft.");
+      return;
+    }
     setBusy(true);
     try {
       const id = crypto.randomUUID();
@@ -429,6 +589,8 @@ async function applyTextBoxes() {
       setPage(0);
       setTextBoxes([]);
       setSelectedTextId(null);
+      setPdfTextEdits([]);
+      setSelectedPdfTextId(null);
       setShowDrafts(false);
       setNotice("");
     } catch (error) {
@@ -460,6 +622,10 @@ async function applyTextBoxes() {
 
   async function extractPage() {
     if (!bytes) return;
+    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
+      setNotice("Apply pending text changes before extracting a page.");
+      return;
+    }
     const source = await PDFDocument.load(bytes);
     const output = await PDFDocument.create();
     const [copied] = await output.copyPages(source, [page]);
@@ -469,6 +635,10 @@ async function applyTextBoxes() {
 
   async function movePage(direction: -1 | 1) {
     if (!bytes || page + direction < 0 || page + direction >= pageCount) return;
+    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
+      setNotice("Apply pending text changes before organizing pages.");
+      return;
+    }
     try {
       const pdf = await PDFDocument.load(bytes);
       const order = Array.from({ length: pdf.getPageCount() }, (_, i) => i);
@@ -502,6 +672,10 @@ async function applyTextBoxes() {
       const converted = new Uint8Array(pdf.output("arraybuffer"));
       setBytes(converted);
       setFileName(file.name.replace(/\.docx?$/i, ".pdf"));
+      setTextBoxes([]);
+      setSelectedTextId(null);
+      setPdfTextEdits([]);
+      setSelectedPdfTextId(null);
       const parsed = await PDFDocument.load(converted);
       setPageCount(parsed.getPageCount());
       setPage(0);
@@ -513,6 +687,14 @@ async function applyTextBoxes() {
       event.target.value = "";
     }
   }
+
+  const selectedPdfText = pdfTextItems.find(
+    (item) => item.id === selectedPdfTextId
+  );
+  const selectedPdfTextEdit = pdfTextEdits.find(
+    (edit) => edit.id === selectedPdfTextId && edit.page === page
+  );
+  const hasPendingTextChanges = textBoxes.length > 0 || pdfTextEdits.length > 0;
 
   if (!authReady) return <main className="center-screen">Loading Paperdesk…</main>;
   if (!user?.emailVerified) {
@@ -565,11 +747,41 @@ async function applyTextBoxes() {
               <div className="panel-heading"><span>EDIT TOOLS</span><span className="pill">{pageCount} pages</span></div>
               <div className="tool-section text-editor-tools">
                 <h3>Text editor</h3>
-                <p>Add and position editable text boxes on your PDF page.</p>
+                <p>Select existing text to replace or remove it, or add a new text box.</p>
 
                 <button className="primary full" onClick={addTextBox}>
                   ＋ Add text box
                 </button>
+
+                {selectedPdfText && (
+                  <>
+                    <label className="editor-label">
+                      Existing PDF text
+                      <textarea
+                        rows={3}
+                        value={selectedPdfTextEdit?.replacement ?? selectedPdfText.text}
+                        onChange={(e) => updateSelectedPdfText(e.target.value)}
+                      />
+                    </label>
+                    <button
+                      className="danger full"
+                      onClick={() => updateSelectedPdfText("")}
+                    >
+                      Remove selected text
+                    </button>
+                    {selectedPdfTextEdit && (
+                      <button
+                        className="secondary full"
+                        onClick={() => updateSelectedPdfText(selectedPdfText.text)}
+                      >
+                        Restore original text
+                      </button>
+                    )}
+                    <p className="editor-hint">
+                      Removing or replacing text covers it with white; this is not secure redaction.
+                    </p>
+                  </>
+                )}
 
                 {selectedTextId && (
                   <>
@@ -682,19 +894,19 @@ async function applyTextBoxes() {
                   </>
                 )}
 
-                {textBoxes.length > 0 && (
-                  <button className="primary full" onClick={() => void applyTextBoxes()}>
-                    Apply text to PDF
+                {hasPendingTextChanges && (
+                  <button className="primary full" onClick={() => void applyTextChanges()}>
+                    Apply text changes
                   </button>
                 )}
 
                 <p className="editor-hint">
-                  Select a text box on the page to edit it. Drag it to move or use its handles
-                  to resize it. Apply your changes before saving or downloading.
+                  Select a new text box to edit it. Drag it to move or use its handles
+                  to resize it. Apply changes before saving or downloading.
                 </p>
               </div>
               <div className="tool-section"><h3>Organize pages</h3><p>Changes apply to page {page + 1}.</p><div className="button-row"><button className="secondary" disabled={page === 0} onClick={() => void movePage(-1)}>↑ Move up</button><button className="secondary" disabled={page >= pageCount - 1} onClick={() => void movePage(1)}>↓ Move down</button></div><button className="secondary full" onClick={() => void extractPage()}>↗ Extract this page</button><button className="danger full" disabled={pageCount <= 1} onClick={() => void updatePdf((pdf) => { pdf.removePage(page); })}>− Remove this page</button><button className="secondary full" onClick={() => void updatePdf((pdf) => { pdf.addPage(); })}>＋ Add blank page</button></div>
-              <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" onClick={() => downloadPdf(bytes, fileName || "edited.pdf")}>↓ Download PDF</button></div>
+              <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" onClick={() => hasPendingTextChanges ? setNotice("Apply pending text changes before downloading.") : downloadPdf(bytes, fileName || "edited.pdf")}>↓ Download PDF</button></div>
             </aside>
             
             <div className="paper-wrap">
@@ -721,21 +933,71 @@ async function applyTextBoxes() {
                     onMouseDown={(e) => {
                       if (e.target === e.target.getStage()) {
                         setSelectedTextId(null);
+                        setSelectedPdfTextId(null);
                       }
                     }}
                     onTouchStart={(e) => {
                       if (e.target === e.target.getStage()) {
                         setSelectedTextId(null);
+                        setSelectedPdfTextId(null);
                       }
                     }}
                   >
                     <Layer>
+                      {pdfTextEdits.filter((edit) => edit.page === page).map((edit) => (
+                        <Rect
+                          key={`mask-${edit.id}`}
+                          x={edit.x}
+                          y={edit.y}
+                          width={edit.width}
+                          height={edit.height}
+                          fill="white"
+                          listening={false}
+                        />
+                      ))}
+                      {pdfTextEdits.filter((edit) => edit.page === page && edit.replacement).map((edit) => (
+                        <KonvaText
+                          key={`replacement-${edit.id}`}
+                          x={edit.x}
+                          y={edit.y}
+                          width={edit.width}
+                          text={edit.replacement}
+                          fontSize={Math.max(8, edit.fontSize * edit.scale)}
+                          fill="#000000"
+                          listening={false}
+                        />
+                      ))}
+                      {pdfTextItems.map((item) => {
+                      const isSelected = selectedPdfTextId === item.id;
+
+                      return (
+                        <Rect
+                          key={`existing-${item.id}`}
+                          x={item.x}
+                          y={item.y}
+                          width={item.width}
+                          height={item.height}
+                          fill="rgba(49, 94, 232, 0.025)"
+                          stroke={isSelected ? "#315ee8" : "rgba(49, 94, 232, 0.25)"}
+                          strokeWidth={isSelected ? 2 : 0.7}
+                          onClick={() => {
+                            selectPdfText(item);
+                          }}
+                          onTap={() => {
+                            selectPdfText(item);
+                          }}
+                        />
+                      );
+                    })}
                       {textBoxes.map((item) => (
                         <EditableTextBox
                           key={item.id}
                           item={item}
                           selected={selectedTextId === item.id}
-                          onSelect={() => setSelectedTextId(item.id)}
+                          onSelect={() => {
+                            setSelectedTextId(item.id);
+                            setSelectedPdfTextId(null);
+                          }}
                           onChange={(next) =>
                             setTextBoxes((current) =>
                               current.map((box) =>
