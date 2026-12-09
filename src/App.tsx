@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import {
   Stage,
   Layer,
+  Group,
+  Image as KonvaImage,
   Text as KonvaText,
   Transformer,
   Rect,
@@ -28,7 +30,15 @@ import {
   setDoc,
 } from "firebase/firestore";
 import { deleteObject, getBytes, ref, uploadBytes } from "firebase/storage";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import {
+  PDFCheckBox,
+  PDFDocument,
+  PDFDropdown,
+  PDFRadioGroup,
+  PDFTextField,
+  StandardFonts,
+  rgb,
+} from "pdf-lib";
 import * as pdfjs from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { jsPDF } from "jspdf";
@@ -73,7 +83,415 @@ type PdfTextItem = {
 type PdfTextEdit = PdfTextItem & {
   page: number;
   replacement: string;
+  originalX: number;
+  originalY: number;
+  originalWidth: number;
+  originalHeight: number;
 };
+
+type PdfFormWidget = {
+  id: string;
+  name: string;
+  page: number;
+  type: "dropdown" | "checkbox" | "text" | "radio";
+  value: string | boolean;
+  options: string[];
+  option?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+type PdfFormEdit = {
+  name: string;
+  type: PdfFormWidget["type"];
+  value: string | boolean;
+};
+
+type PdfImageItem = {
+  id: string;
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  rotation: number;
+  viewportTransform: Transform;
+  dataUrl: string;
+  pdfX: number;
+  pdfY: number;
+  pdfWidth: number;
+  pdfHeight: number;
+};
+
+type PdfImageEdit = PdfImageItem & {
+  isNew: boolean;
+  deleted: boolean;
+};
+
+type EditablePdfText = PdfTextEdit & { changed: boolean };
+
+type Transform = [number, number, number, number, number, number];
+
+function multiplyTransforms(left: number[], right: number[]): Transform {
+  return [
+    left[0] * right[0] + left[2] * right[1],
+    left[1] * right[0] + left[3] * right[1],
+    left[0] * right[2] + left[2] * right[3],
+    left[1] * right[2] + left[3] * right[3],
+    left[0] * right[4] + left[2] * right[5] + left[4],
+    left[1] * right[4] + left[3] * right[5] + left[5],
+  ];
+}
+
+function viewportRectToPdf(
+  rect: { x: number; y: number; width: number; height: number },
+  transform: number[]
+) {
+  const determinant = transform[0] * transform[3] - transform[1] * transform[2];
+  if (Math.abs(determinant) < 0.000001) {
+    throw new Error("Could not map the image position to the PDF page.");
+  }
+  const inverse: Transform = [
+    transform[3] / determinant,
+    -transform[1] / determinant,
+    -transform[2] / determinant,
+    transform[0] / determinant,
+    (transform[2] * transform[5] - transform[3] * transform[4]) / determinant,
+    (transform[1] * transform[4] - transform[0] * transform[5]) / determinant,
+  ];
+  const points = [
+    [rect.x, rect.y],
+    [rect.x + rect.width, rect.y],
+    [rect.x, rect.y + rect.height],
+    [rect.x + rect.width, rect.y + rect.height],
+  ].map(([x, y]) => [
+    inverse[0] * x + inverse[2] * y + inverse[4],
+    inverse[1] * x + inverse[3] * y + inverse[5],
+  ]);
+  const xs = points.map(([x]) => x);
+  const ys = points.map(([, y]) => y);
+  return {
+    x: Math.min(...xs),
+    y: Math.min(...ys),
+    width: Math.max(...xs) - Math.min(...xs),
+    height: Math.max(...ys) - Math.min(...ys),
+  };
+}
+
+async function rotateImageDataUrl(dataUrl: string, rotation: number): Promise<string> {
+  const image = new window.Image();
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error("Could not prepare the image for this page."));
+    image.src = dataUrl;
+  });
+  const normalizedRotation = ((rotation % 360) + 360) % 360;
+  if (normalizedRotation === 0) return dataUrl;
+  const radians = (normalizedRotation * Math.PI) / 180;
+  const swap = normalizedRotation === 90 || normalizedRotation === 270;
+  const canvas = document.createElement("canvas");
+  canvas.width = swap ? image.naturalHeight : image.naturalWidth;
+  canvas.height = swap ? image.naturalWidth : image.naturalHeight;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Image processing is unavailable in this browser.");
+  context.translate(canvas.width / 2, canvas.height / 2);
+  context.rotate(radians);
+  context.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2);
+  return canvas.toDataURL("image/png");
+}
+
+function extractImageBounds(
+  operatorList: { fnArray: number[]; argsArray: unknown[][] },
+  viewport: { transform: number[]; width: number; height: number }
+) {
+  const bounds: Array<{ x: number; y: number; width: number; height: number }> = [];
+  const stack: Transform[] = [];
+  let transform: Transform = [1, 0, 0, 1, 0, 0];
+  const addBounds = (imageTransform: number[]) => {
+    const matrix = multiplyTransforms(viewport.transform, imageTransform);
+    const points = [
+      [0, 0],
+      [1, 0],
+      [0, 1],
+      [1, 1],
+    ].map(([x, y]) => [
+      matrix[0] * x + matrix[2] * y + matrix[4],
+      matrix[1] * x + matrix[3] * y + matrix[5],
+    ]);
+    const xValues = points.map(([x]) => x);
+    const yValues = points.map(([, y]) => y);
+    const x = Math.max(0, Math.min(...xValues));
+    const y = Math.max(0, Math.min(...yValues));
+    const right = Math.min(viewport.width, Math.max(...xValues));
+    const bottom = Math.min(viewport.height, Math.max(...yValues));
+    if (right - x >= 6 && bottom - y >= 6) {
+      bounds.push({ x, y, width: right - x, height: bottom - y });
+    }
+  };
+
+  operatorList.fnArray.forEach((operation, index) => {
+    if (operation === pdfjs.OPS.save) {
+      stack.push([...transform] as Transform);
+    } else if (operation === pdfjs.OPS.restore) {
+      const previous = stack.pop();
+      if (previous) transform = previous;
+    } else if (operation === pdfjs.OPS.transform) {
+      const next = operatorList.argsArray[index] as number[];
+      if (next.length >= 6) transform = multiplyTransforms(transform, next);
+    } else if (
+      operation === pdfjs.OPS.paintImageXObject ||
+      operation === pdfjs.OPS.paintInlineImageXObject ||
+      operation === pdfjs.OPS.paintImageMaskXObject
+    ) {
+      addBounds(transform);
+    } else if (operation === pdfjs.OPS.paintImageXObjectRepeat) {
+      const args = operatorList.argsArray[index] as [string, number, number, number[]];
+      const scaleX = args[1];
+      const scaleY = args[2];
+      const positions = args[3];
+      for (let position = 0; position < positions.length; position += 2) {
+        addBounds(multiplyTransforms(transform, [
+          scaleX,
+          0,
+          0,
+          scaleY,
+          positions[position],
+          positions[position + 1],
+        ]));
+      }
+    }
+  });
+
+  return bounds;
+}
+
+async function normalizeImageFile(file: File): Promise<string> {
+  const sourceUrl = URL.createObjectURL(file);
+  try {
+    const image = new window.Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("Could not read the selected image."));
+      image.src = sourceUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Image processing is unavailable in this browser.");
+    context.drawImage(image, 0, 0);
+    return canvas.toDataURL("image/png");
+  } finally {
+    URL.revokeObjectURL(sourceUrl);
+  }
+}
+
+function imageDataUrlToBytes(dataUrl: string): Uint8Array {
+  const base64 = dataUrl.split(",")[1];
+  if (!base64) throw new Error("Image data is invalid.");
+  const binary = atob(base64);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function fitCanvasText(text: string, fontSize: number, width: number) {
+  const context = document.createElement("canvas").getContext("2d");
+  if (!context) return fontSize;
+  context.font = `${fontSize}px Arial`;
+  const textWidth = context.measureText(text).width;
+  return textWidth > width ? Math.max(4, fontSize * width / textWidth) : fontSize;
+}
+
+function EditablePdfTextBox({
+  item,
+  selected,
+  onSelect,
+  onChange,
+}: {
+  item: EditablePdfText;
+  selected: boolean;
+  onSelect: () => void;
+  onChange: (next: PdfTextEdit) => void;
+}) {
+  const groupRef = useRef<Konva.Group>(null);
+  const transformerRef = useRef<Konva.Transformer>(null);
+
+  useEffect(() => {
+    if (!selected || !groupRef.current || !transformerRef.current) return;
+    transformerRef.current.nodes([groupRef.current]);
+    transformerRef.current.getLayer()?.batchDraw();
+  }, [selected]);
+
+  return (
+    <>
+      <Group
+        ref={groupRef}
+        x={item.x}
+        y={item.y}
+        draggable
+        onClick={onSelect}
+        onTap={onSelect}
+        onDragStart={onSelect}
+        onDragEnd={(event) =>
+          onChange({
+            ...item,
+            x: event.target.x(),
+            y: event.target.y(),
+            baseline: item.baseline - (event.target.y() - item.y) / item.scale,
+          })
+        }
+        onTransformEnd={() => {
+          const node = groupRef.current;
+          if (!node) return;
+          const scaleX = node.scaleX();
+          const scaleY = node.scaleY();
+          const nextX = node.x();
+          const nextY = node.y();
+          node.scaleX(1);
+          node.scaleY(1);
+          onChange({
+            ...item,
+            x: nextX,
+            y: nextY,
+            width: Math.max(12, item.width * scaleX),
+            height: Math.max(8, item.height * scaleY),
+            fontSize: Math.max(4, item.fontSize * scaleY),
+            baseline: item.baseline - (nextY - item.y) / item.scale,
+          });
+        }}
+      >
+        <Rect
+          width={item.width}
+          height={item.height}
+          fill={item.changed ? "white" : "rgba(49, 94, 232, 0.025)"}
+          stroke={selected ? "#315ee8" : "rgba(49, 94, 232, 0.25)"}
+          strokeWidth={selected ? 2 : 0.7}
+        />
+        {item.changed && (
+          <KonvaText
+            width={item.width}
+            text={item.replacement}
+            fontSize={fitCanvasText(
+              item.replacement,
+              Math.max(4, item.fontSize * item.scale),
+              item.width
+            )}
+            wrap="none"
+            fill="#000000"
+          />
+        )}
+      </Group>
+      {selected && (
+        <Transformer
+          ref={transformerRef}
+          rotateEnabled={false}
+          enabledAnchors={[
+            "middle-left",
+            "middle-right",
+            "top-left",
+            "top-right",
+            "bottom-left",
+            "bottom-right",
+          ]}
+          boundBoxFunc={(oldBox, newBox) =>
+            newBox.width < 12 || newBox.height < 8 ? oldBox : newBox
+          }
+        />
+      )}
+    </>
+  );
+}
+
+function EditableImage({
+  item,
+  selected,
+  onSelect,
+  onChange,
+}: {
+  item: PdfImageEdit;
+  selected: boolean;
+  onSelect: () => void;
+  onChange: (next: PdfImageEdit) => void;
+}) {
+  const [image, setImage] = useState<HTMLImageElement | null>(null);
+  const imageRef = useRef<Konva.Image>(null);
+  const transformerRef = useRef<Konva.Transformer>(null);
+
+  useEffect(() => {
+    let active = true;
+    const source = new window.Image();
+    source.onload = () => {
+      if (active) setImage(source);
+    };
+    source.onerror = () => {
+      if (active) setImage(null);
+    };
+    source.src = item.dataUrl;
+    return () => {
+      active = false;
+    };
+  }, [item.dataUrl]);
+
+  useEffect(() => {
+    if (!selected || !imageRef.current || !transformerRef.current) return;
+    transformerRef.current.nodes([imageRef.current]);
+    transformerRef.current.getLayer()?.batchDraw();
+  }, [selected, image]);
+
+  if (item.deleted || !image) return null;
+
+  return (
+    <>
+      <KonvaImage
+        ref={imageRef}
+        image={image}
+        x={item.x}
+        y={item.y}
+        width={item.width}
+        height={item.height}
+        draggable
+        onClick={onSelect}
+        onTap={onSelect}
+        onDragEnd={(event) =>
+          onChange({ ...item, x: event.target.x(), y: event.target.y() })
+        }
+        onTransformEnd={() => {
+          const node = imageRef.current;
+          if (!node) return;
+          const scaleX = node.scaleX();
+          const scaleY = node.scaleY();
+          node.scaleX(1);
+          node.scaleY(1);
+          onChange({
+            ...item,
+            x: node.x(),
+            y: node.y(),
+            width: Math.max(12, node.width() * scaleX),
+            height: Math.max(12, node.height() * scaleY),
+          });
+        }}
+      />
+      {selected && (
+        <Transformer
+          ref={transformerRef}
+          rotateEnabled={false}
+          keepRatio
+          enabledAnchors={[
+            "top-left",
+            "top-right",
+            "bottom-left",
+            "bottom-right",
+          ]}
+          boundBoxFunc={(oldBox, newBox) =>
+            newBox.width < 12 || newBox.height < 12 ? oldBox : newBox
+          }
+        />
+      )}
+    </>
+  );
+}
 
 function EditableTextBox({
   item,
@@ -187,11 +605,22 @@ function App() {
   const [pdfTextItems, setPdfTextItems] = useState<PdfTextItem[]>([]);
   const [selectedPdfTextId, setSelectedPdfTextId] = useState<string | null>(null);
   const [pdfTextEdits, setPdfTextEdits] = useState<PdfTextEdit[]>([]);
+  const [formWidgets, setFormWidgets] = useState<PdfFormWidget[]>([]);
+  const [formEdits, setFormEdits] = useState<PdfFormEdit[]>([]);
+  const [imageItems, setImageItems] = useState<PdfImageItem[]>([]);
+  const [imageEdits, setImageEdits] = useState<PdfImageEdit[]>([]);
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const [viewportScale, setViewportScale] = useState(1);
+  const [pageViewportTransform, setPageViewportTransform] = useState<Transform>([
+    1, 0, 0, -1, 0, 0,
+  ]);
+  const [pageRotation, setPageRotation] = useState(0);
   const [showDrafts, setShowDrafts] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const wordInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!auth) {
@@ -216,8 +645,11 @@ function App() {
       const base = pdfPage.getViewport({ scale: 1 });
       const scale = Math.min(1.35, 760 / base.width, 760 / base.height);
       const viewport = pdfPage.getViewport({ scale });
-      // Extract selectable text from the current PDF page.
-      const textContent = await pdfPage.getTextContent();
+      const [textContent, operatorList, editablePdf] = await Promise.all([
+        pdfPage.getTextContent(),
+        pdfPage.getOperatorList(),
+        PDFDocument.load(bytes!),
+      ]);
 
       const extractedText: PdfTextItem[] = textContent.items.flatMap(
         (rawItem, index) => {
@@ -276,6 +708,58 @@ function App() {
 
       setPdfTextItems(extractedText);
       setSelectedPdfTextId(null);
+      setViewportScale(viewport.scale);
+      const pdfPages = editablePdf.getPages();
+      const detectedWidgets: PdfFormWidget[] = [];
+      for (const field of editablePdf.getForm().getFields()) {
+        let type: PdfFormWidget["type"];
+        let value: string | boolean;
+        let options: string[];
+        if (field instanceof PDFDropdown) {
+          type = "dropdown";
+          value = field.getSelected()[0] ?? "";
+          options = field.getOptions();
+        } else if (field instanceof PDFCheckBox) {
+          type = "checkbox";
+          value = field.isChecked();
+          options = [];
+        } else if (field instanceof PDFTextField) {
+          type = "text";
+          value = field.getText() ?? "";
+          options = [];
+        } else if (field instanceof PDFRadioGroup) {
+          type = "radio";
+          value = field.getSelected() ?? "";
+          options = field.getOptions();
+        } else {
+          continue;
+        }
+        field.acroField.getWidgets().forEach((widget, widgetIndex) => {
+          const fieldPage = pdfPages.findIndex((candidate) => candidate.ref === widget.P());
+          if (fieldPage !== page) return;
+          const rectangle = widget.getRectangle();
+          const viewportRect = viewport.convertToViewportRectangle([
+            rectangle.x,
+            rectangle.y,
+            rectangle.x + rectangle.width,
+            rectangle.y + rectangle.height,
+          ]);
+          detectedWidgets.push({
+            id: `${field.getName()}-${widgetIndex}`,
+            name: field.getName(),
+            page,
+            type,
+            value,
+            options,
+            option: type === "radio" ? options[widgetIndex] : undefined,
+            x: Math.min(viewportRect[0], viewportRect[2]),
+            y: Math.min(viewportRect[1], viewportRect[3]),
+            width: Math.abs(viewportRect[2] - viewportRect[0]),
+            height: Math.abs(viewportRect[3] - viewportRect[1]),
+          });
+        });
+      }
+      setFormWidgets(detectedWidgets);
       const canvas = canvasRef.current;
       canvas.width = viewport.width;
       canvas.height = viewport.height;
@@ -283,7 +767,46 @@ function App() {
         width: viewport.width,
         height: viewport.height,
     });
+      setPageViewportTransform([...viewport.transform] as Transform);
+      setPageRotation(viewport.rotation);
       await pdfPage.render({ canvas, canvasContext: canvas.getContext("2d")!, viewport }).promise;
+      if (cancelled) return;
+
+      const detectedImages = extractImageBounds(operatorList, viewport);
+      const extractedImages: PdfImageItem[] = detectedImages.flatMap((bounds, index) => {
+        const left = Math.floor(bounds.x);
+        const top = Math.floor(bounds.y);
+        const width = Math.min(canvas.width - left, Math.ceil(bounds.x + bounds.width) - left);
+        const height = Math.min(canvas.height - top, Math.ceil(bounds.y + bounds.height) - top);
+        if (width < 6 || height < 6) return [];
+
+        const crop = document.createElement("canvas");
+        crop.width = width;
+        crop.height = height;
+        const context = crop.getContext("2d");
+        if (!context) throw new Error("Image processing is unavailable in this browser.");
+        context.drawImage(canvas, left, top, width, height, 0, 0, width, height);
+
+        const pdfRect = viewportRectToPdf(bounds, viewport.transform);
+        return [{
+          id: `${page}-image-${index}`,
+          page,
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+          scale: viewport.scale,
+          rotation: viewport.rotation,
+          viewportTransform: [...viewport.transform] as Transform,
+          dataUrl: crop.toDataURL("image/png"),
+          pdfX: pdfRect.x,
+          pdfY: pdfRect.y,
+          pdfWidth: pdfRect.width,
+          pdfHeight: pdfRect.height,
+        }];
+      });
+      setImageItems(extractedImages);
+      setSelectedImageId(null);
     }
     renderPage().catch((error: unknown) => setNotice(error instanceof Error ? error.message : "Could not render this PDF."));
     return () => { cancelled = true; };
@@ -345,6 +868,11 @@ function App() {
       setSelectedTextId(null);
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
+      setFormEdits([]);
+      setFormWidgets([]);
+      setImageItems([]);
+      setImageEdits([]);
+      setSelectedImageId(null);
       setShowDrafts(false);
       setNotice("");
     } catch (error) {
@@ -354,8 +882,8 @@ function App() {
 
   async function updatePdf(edit: (pdf: PDFDocument) => void | Promise<void>) {
     if (!bytes) return;
-    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
-      setNotice("Apply pending text changes before organizing pages.");
+    if (hasPendingDocumentChanges) {
+      setNotice("Apply pending changes before organizing pages.");
       return;
     }
     try {
@@ -391,6 +919,8 @@ function App() {
 
   setTextBoxes((current) => [...current, newBox]);
   setSelectedTextId(id);
+  setSelectedImageId(null);
+  setSelectedPdfTextId(null);
 }
 
 function updateTextBox(id: string, changes: Partial<TextBox>) {
@@ -414,34 +944,161 @@ function deleteSelectedTextBox() {
 function selectPdfText(item: PdfTextItem) {
   setSelectedPdfTextId(item.id);
   setSelectedTextId(null);
+  setSelectedImageId(null);
 }
 
 function updateSelectedPdfText(replacement: string) {
   if (!selectedPdfTextId) return;
   const item = pdfTextItems.find((candidate) => candidate.id === selectedPdfTextId);
   if (!item) return;
-
-  setPdfTextEdits((current) => {
-    if (replacement === item.text) {
-      return current.filter(
-        (edit) => edit.id !== selectedPdfTextId || edit.page !== page
-      );
-    }
-    const existing = current.some(
-      (edit) => edit.id === selectedPdfTextId && edit.page === page
-    );
-    return existing
-      ? current.map((edit) =>
-          edit.id === selectedPdfTextId && edit.page === page
-            ? { ...edit, replacement }
-            : edit
-        )
-      : [...current, { ...item, page, replacement }];
+  const existing = pdfTextEdits.find(
+    (edit) => edit.id === selectedPdfTextId && edit.page === page
+  );
+  updatePdfTextEdit({
+    ...(existing ?? {
+      ...item,
+      page,
+      replacement: item.text,
+      originalX: item.x,
+      originalY: item.y,
+      originalWidth: item.width,
+      originalHeight: item.height,
+    }),
+    replacement,
   });
 }
 
-async function applyTextChanges() {
-  if (!bytes || (textBoxes.length === 0 && pdfTextEdits.length === 0)) return;
+function updatePdfTextEdit(next: PdfTextEdit) {
+  const original = pdfTextItems.find((item) => item.id === next.id);
+  const isOriginal = original
+    && next.replacement === original.text
+    && next.x === original.x
+    && next.y === original.y
+    && next.width === original.width
+    && next.height === original.height
+    && next.fontSize === original.fontSize;
+  setPdfTextEdits((current) => {
+    const exists = current.some((edit) => edit.id === next.id && edit.page === next.page);
+    if (isOriginal) {
+      return current.filter((edit) => edit.id !== next.id || edit.page !== next.page);
+    }
+    return exists
+      ? current.map((edit) =>
+          edit.id === next.id && edit.page === next.page ? next : edit
+        )
+      : [...current, next];
+  });
+}
+
+function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
+  setFormEdits((current) => {
+    const existing = current.some((edit) => edit.name === widget.name);
+    const next = { name: widget.name, type: widget.type, value };
+    return existing
+      ? current.map((edit) => edit.name === widget.name ? next : edit)
+      : [...current, next];
+  });
+}
+
+function updateImageEdit(item: PdfImageEdit) {
+  setImageEdits((current) => {
+    const exists = current.some((edit) => edit.id === item.id);
+    return exists
+      ? current.map((edit) => edit.id === item.id ? item : edit)
+      : [...current, item];
+  });
+}
+
+function selectImage(item: PdfImageItem) {
+  setSelectedImageId(item.id);
+  setSelectedTextId(null);
+  setSelectedPdfTextId(null);
+}
+
+function updateImageGeometry(item: PdfImageEdit) {
+  updateImageEdit({ ...item, deleted: false });
+}
+
+function removeSelectedImage() {
+  if (!selectedImageId) return;
+  const selectedEdit = imageEdits.find((edit) => edit.id === selectedImageId);
+  if (selectedEdit?.isNew) {
+    setImageEdits((current) => current.filter((edit) => edit.id !== selectedImageId));
+    setSelectedImageId(null);
+  } else if (selectedEdit) {
+    updateImageEdit({ ...selectedEdit, deleted: true });
+  } else {
+    const selected = imageItems.find((item) => item.id === selectedImageId);
+    if (selected) updateImageEdit({ ...selected, isNew: false, deleted: true });
+  }
+}
+
+async function addOrReplaceImage(event: ChangeEvent<HTMLInputElement>) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  if (!["image/png", "image/jpeg"].includes(file.type)) {
+    setNotice("Choose a PNG or JPEG image.");
+    event.target.value = "";
+    return;
+  }
+
+  try {
+    const normalized = await normalizeImageFile(file);
+    if (selectedImageId) {
+      const currentEdit = imageEdits.find((edit) => edit.id === selectedImageId);
+      const original = imageItems.find((item) => item.id === selectedImageId);
+      const target = currentEdit ?? (original ? { ...original, isNew: false, deleted: false } : null);
+      if (target) updateImageEdit({ ...target, dataUrl: normalized, deleted: false });
+    } else {
+      const loadedImage = new window.Image();
+      await new Promise<void>((resolve, reject) => {
+        loadedImage.onload = () => resolve();
+        loadedImage.onerror = () => reject(new Error("Could not read the selected image."));
+        loadedImage.src = normalized;
+      });
+      if (canvasSize.width <= 0 || canvasSize.height <= 0) {
+        throw new Error("Wait for the PDF page to finish rendering before adding an image.");
+      }
+      const maxDimension = Math.min(220, canvasSize.width * 0.45, canvasSize.height * 0.45);
+      const imageScale = maxDimension / Math.max(loadedImage.naturalWidth, loadedImage.naturalHeight);
+      const width = loadedImage.naturalWidth * imageScale;
+      const height = loadedImage.naturalHeight * imageScale;
+      const rect = viewportRectToPdf(
+        { x: 40, y: 40, width, height },
+        pageViewportTransform
+      );
+      const image: PdfImageEdit = {
+        id: crypto.randomUUID(),
+        page,
+        x: 40,
+        y: 40,
+        width,
+        height,
+        scale: viewportScale,
+        rotation: pageRotation,
+        viewportTransform: pageViewportTransform,
+        dataUrl: normalized,
+        pdfX: rect.x,
+        pdfY: rect.y,
+        pdfWidth: rect.width,
+        pdfHeight: rect.height,
+        isNew: true,
+        deleted: false,
+      };
+      setImageEdits((current) => [...current, image]);
+      setSelectedImageId(image.id);
+      setSelectedTextId(null);
+      setSelectedPdfTextId(null);
+    }
+  } catch (error) {
+    setNotice(error instanceof Error ? error.message : "Could not add this image.");
+  } finally {
+    event.target.value = "";
+  }
+}
+
+async function applyDocumentChanges() {
+  if (!bytes || !hasPendingDocumentChanges) return;
 
   try {
     const pdf = await PDFDocument.load(bytes);
@@ -461,7 +1118,17 @@ async function applyTextChanges() {
       const y = target.getHeight() - (edit.y + edit.height) / scale;
       const width = edit.width / scale;
       const height = edit.height / scale;
+      const originalX = edit.originalX / scale;
+      const originalY =
+        target.getHeight() - (edit.originalY + edit.originalHeight) / scale;
 
+      target.drawRectangle({
+        x: originalX - 1,
+        y: originalY - 1,
+        width: edit.originalWidth / scale + 2,
+        height: edit.originalHeight / scale + 2,
+        color: rgb(1, 1, 1),
+      });
       target.drawRectangle({
         x: x - 1,
         y: y - 1,
@@ -482,6 +1149,61 @@ async function applyTextChanges() {
           font: fonts.regular,
           color: rgb(0, 0, 0),
         });
+      }
+    }
+
+    for (const edit of imageEdits) {
+      const target = pdf.getPage(edit.page);
+      if (!edit.isNew) {
+        target.drawRectangle({
+          x: edit.pdfX,
+          y: edit.pdfY,
+          width: edit.pdfWidth,
+          height: edit.pdfHeight,
+          color: rgb(1, 1, 1),
+        });
+      }
+      if (!edit.deleted) {
+        const imageData = await rotateImageDataUrl(edit.dataUrl, -edit.rotation);
+        const embeddedImage = await pdf.embedPng(imageDataUrlToBytes(imageData));
+        const destination = viewportRectToPdf(
+          { x: edit.x, y: edit.y, width: edit.width, height: edit.height },
+          edit.viewportTransform
+        );
+        target.drawImage(embeddedImage, destination);
+      }
+    }
+
+    if (formEdits.length > 0) {
+      const form = pdf.getForm();
+      for (const edit of formEdits) {
+        const field = form.getField(edit.name);
+        if (edit.type === "dropdown" && field instanceof PDFDropdown) {
+          if (typeof edit.value !== "string") {
+            throw new Error(`Invalid value for dropdown "${edit.name}".`);
+          }
+          if (edit.value) field.select(edit.value);
+          else field.clear();
+        } else if (edit.type === "checkbox" && field instanceof PDFCheckBox) {
+          if (typeof edit.value !== "boolean") {
+            throw new Error(`Invalid value for checkbox "${edit.name}".`);
+          }
+          if (edit.value) field.check();
+          else field.uncheck();
+        } else if (edit.type === "text" && field instanceof PDFTextField) {
+          if (typeof edit.value !== "string") {
+            throw new Error(`Invalid value for text field "${edit.name}".`);
+          }
+          field.setText(edit.value);
+        } else if (edit.type === "radio" && field instanceof PDFRadioGroup) {
+          if (typeof edit.value !== "string") {
+            throw new Error(`Invalid value for radio group "${edit.name}".`);
+          }
+          if (edit.value) field.select(edit.value);
+          else field.clear();
+        } else {
+          throw new Error(`Unsupported PDF field "${edit.name}".`);
+        }
       }
     }
 
@@ -540,20 +1262,23 @@ async function applyTextChanges() {
     setSelectedTextId(null);
     setPdfTextEdits([]);
     setSelectedPdfTextId(null);
-    setNotice("Text changes applied to the PDF.");
+    setFormEdits([]);
+    setImageEdits([]);
+    setSelectedImageId(null);
+    setNotice("Document changes applied to the PDF.");
   } catch (error) {
     setNotice(
       error instanceof Error
         ? error.message
-        : "Could not apply text changes."
+        : "Could not apply document changes."
     );
   }
 }
 
   async function saveDraft() {
     if (!bytes || !user || !db || !storage) return;
-    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
-      setNotice("Apply pending text changes before saving this draft.");
+    if (hasPendingDocumentChanges) {
+      setNotice("Apply pending changes before saving this draft.");
       return;
     }
     setBusy(true);
@@ -591,6 +1316,11 @@ async function applyTextChanges() {
       setSelectedTextId(null);
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
+      setFormEdits([]);
+      setFormWidgets([]);
+      setImageItems([]);
+      setImageEdits([]);
+      setSelectedImageId(null);
       setShowDrafts(false);
       setNotice("");
     } catch (error) {
@@ -622,8 +1352,8 @@ async function applyTextChanges() {
 
   async function extractPage() {
     if (!bytes) return;
-    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
-      setNotice("Apply pending text changes before extracting a page.");
+    if (hasPendingDocumentChanges) {
+      setNotice("Apply pending changes before extracting a page.");
       return;
     }
     const source = await PDFDocument.load(bytes);
@@ -635,8 +1365,8 @@ async function applyTextChanges() {
 
   async function movePage(direction: -1 | 1) {
     if (!bytes || page + direction < 0 || page + direction >= pageCount) return;
-    if (textBoxes.length > 0 || pdfTextEdits.length > 0) {
-      setNotice("Apply pending text changes before organizing pages.");
+    if (hasPendingDocumentChanges) {
+      setNotice("Apply pending changes before organizing pages.");
       return;
     }
     try {
@@ -676,6 +1406,11 @@ async function applyTextChanges() {
       setSelectedTextId(null);
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
+      setFormEdits([]);
+      setFormWidgets([]);
+      setImageItems([]);
+      setImageEdits([]);
+      setSelectedImageId(null);
       const parsed = await PDFDocument.load(converted);
       setPageCount(parsed.getPageCount());
       setPage(0);
@@ -694,7 +1429,13 @@ async function applyTextChanges() {
   const selectedPdfTextEdit = pdfTextEdits.find(
     (edit) => edit.id === selectedPdfTextId && edit.page === page
   );
-  const hasPendingTextChanges = textBoxes.length > 0 || pdfTextEdits.length > 0;
+  const selectedImageEdit = imageEdits.find((edit) => edit.id === selectedImageId);
+  const selectedImage = imageItems.find((item) => item.id === selectedImageId);
+  const hasPendingDocumentChanges =
+    textBoxes.length > 0 ||
+    pdfTextEdits.length > 0 ||
+    formEdits.length > 0 ||
+    imageEdits.length > 0;
 
   if (!authReady) return <main className="center-screen">Loading Paperdesk…</main>;
   if (!user?.emailVerified) {
@@ -734,6 +1475,7 @@ async function applyTextChanges() {
           {!showDrafts && <div className="actions"><button className="secondary" onClick={() => wordInputRef.current?.click()}>⇧ Convert Word</button><button className="primary" onClick={() => fileInputRef.current?.click()}>＋ Open a PDF</button></div>}
           <input ref={fileInputRef} hidden type="file" accept="application/pdf,.pdf" onChange={(e) => void acceptPdf(e.target.files?.[0])} />
           <input ref={wordInputRef} hidden type="file" accept=".docx" onChange={(e) => void convertWord(e)} />
+          <input ref={imageInputRef} hidden type="file" accept="image/png,image/jpeg" onChange={(e) => void addOrReplaceImage(e)} />
         </section>
         {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice("")}>×</button></div>}
         {showDrafts ? (
@@ -782,6 +1524,84 @@ async function applyTextChanges() {
                     </p>
                   </>
                 )}
+
+                {formWidgets.length > 0 && (
+                  <div className="tool-section">
+                    <h3>Interactive PDF fields</h3>
+                    <p>Update dropdowns and checkboxes in the uploaded form.</p>
+                    {Array.from(new Map(
+                      formWidgets.map((widget) => [widget.name, widget])
+                    ).values()).map((widget) => {
+                      const edit = formEdits.find((item) => item.name === widget.name);
+                      const value = edit?.value ?? widget.value;
+                      return widget.type === "dropdown" ? (
+                        <label className="editor-label" key={widget.id}>
+                          {widget.name}
+                          <select
+                            value={typeof value === "string" ? value : ""}
+                            onChange={(event) => updateFormValue(widget, event.target.value)}
+                          >
+                            {!widget.options.includes(typeof value === "string" ? value : "") && (
+                              <option value="">{typeof value === "string" ? value : ""}</option>
+                            )}
+                            {widget.options.map((option) => (
+                              <option key={option} value={option}>{option}</option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : widget.type === "text" ? (
+                        <label className="editor-label" key={widget.id}>
+                          {widget.name}
+                          <input
+                            type="text"
+                            value={typeof value === "string" ? value : ""}
+                            onChange={(event) => updateFormValue(widget, event.target.value)}
+                          />
+                        </label>
+                      ) : widget.type === "radio" ? (
+                        <div key={widget.id}>
+                          <strong>{widget.name}</strong>
+                          {widget.options.map((option) => (
+                            <label className="format-controls" key={option}>
+                              <input
+                                type="radio"
+                                name={widget.name}
+                                checked={value === option}
+                                onChange={() => updateFormValue(widget, option)}
+                              />
+                              {option}
+                            </label>
+                          ))}
+                        </div>
+                      ) : (
+                        <label className="format-controls" key={widget.id}>
+                          <input
+                            type="checkbox"
+                            checked={typeof value === "boolean" ? value : false}
+                            onChange={(event) => updateFormValue(widget, event.target.checked)}
+                          />
+                          {widget.name}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="tool-section">
+                  <h3>Images</h3>
+                  <p>Select a detected image to move or resize it. You can also replace it or add another.</p>
+                  <button className="secondary full" onClick={() => imageInputRef.current?.click()}>
+                    {selectedImageId ? "Replace selected image" : "＋ Add image"}
+                  </button>
+                  {(selectedImage || selectedImageEdit) && (
+                    <button className="danger full" onClick={removeSelectedImage}>
+                      Remove selected image
+                    </button>
+                  )}
+                  <p className="editor-hint">
+                    Existing images are replaced using a visual overlay; the original image data may remain in the PDF.
+                  </p>
+                </div>
 
                 {selectedTextId && (
                   <>
@@ -894,19 +1714,19 @@ async function applyTextChanges() {
                   </>
                 )}
 
-                {hasPendingTextChanges && (
-                  <button className="primary full" onClick={() => void applyTextChanges()}>
-                    Apply text changes
+                {hasPendingDocumentChanges && (
+                  <button className="primary full" onClick={() => void applyDocumentChanges()}>
+                    Apply all changes
                   </button>
                 )}
 
                 <p className="editor-hint">
-                  Select a new text box to edit it. Drag it to move or use its handles
-                  to resize it. Apply changes before saving or downloading.
+                  Select text or an image on the page to move or resize it. Apply changes
+                  before saving or downloading.
                 </p>
               </div>
               <div className="tool-section"><h3>Organize pages</h3><p>Changes apply to page {page + 1}.</p><div className="button-row"><button className="secondary" disabled={page === 0} onClick={() => void movePage(-1)}>↑ Move up</button><button className="secondary" disabled={page >= pageCount - 1} onClick={() => void movePage(1)}>↓ Move down</button></div><button className="secondary full" onClick={() => void extractPage()}>↗ Extract this page</button><button className="danger full" disabled={pageCount <= 1} onClick={() => void updatePdf((pdf) => { pdf.removePage(page); })}>− Remove this page</button><button className="secondary full" onClick={() => void updatePdf((pdf) => { pdf.addPage(); })}>＋ Add blank page</button></div>
-              <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" onClick={() => hasPendingTextChanges ? setNotice("Apply pending text changes before downloading.") : downloadPdf(bytes, fileName || "edited.pdf")}>↓ Download PDF</button></div>
+              <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" onClick={() => hasPendingDocumentChanges ? setNotice("Apply pending changes before downloading.") : downloadPdf(bytes, fileName || "edited.pdf")}>↓ Download PDF</button></div>
             </aside>
             
             <div className="paper-wrap">
@@ -934,61 +1754,158 @@ async function applyTextChanges() {
                       if (e.target === e.target.getStage()) {
                         setSelectedTextId(null);
                         setSelectedPdfTextId(null);
+                        setSelectedImageId(null);
                       }
                     }}
                     onTouchStart={(e) => {
                       if (e.target === e.target.getStage()) {
                         setSelectedTextId(null);
                         setSelectedPdfTextId(null);
+                        setSelectedImageId(null);
                       }
                     }}
                   >
                     <Layer>
-                      {pdfTextEdits.filter((edit) => edit.page === page).map((edit) => (
-                        <Rect
-                          key={`mask-${edit.id}`}
-                          x={edit.x}
-                          y={edit.y}
-                          width={edit.width}
-                          height={edit.height}
-                          fill="white"
-                          listening={false}
-                        />
-                      ))}
-                      {pdfTextEdits.filter((edit) => edit.page === page && edit.replacement).map((edit) => (
-                        <KonvaText
-                          key={`replacement-${edit.id}`}
-                          x={edit.x}
-                          y={edit.y}
-                          width={edit.width}
-                          text={edit.replacement}
-                          fontSize={Math.max(8, edit.fontSize * edit.scale)}
-                          fill="#000000"
-                          listening={false}
-                        />
-                      ))}
                       {pdfTextItems.map((item) => {
-                      const isSelected = selectedPdfTextId === item.id;
-
-                      return (
-                        <Rect
-                          key={`existing-${item.id}`}
-                          x={item.x}
-                          y={item.y}
-                          width={item.width}
-                          height={item.height}
-                          fill="rgba(49, 94, 232, 0.025)"
-                          stroke={isSelected ? "#315ee8" : "rgba(49, 94, 232, 0.25)"}
-                          strokeWidth={isSelected ? 2 : 0.7}
-                          onClick={() => {
-                            selectPdfText(item);
-                          }}
-                          onTap={() => {
-                            selectPdfText(item);
-                          }}
+                        const edit = pdfTextEdits.find(
+                          (candidate) => candidate.id === item.id && candidate.page === page
+                        );
+                        const current: EditablePdfText = {
+                          ...(edit ?? {
+                            ...item,
+                            page,
+                            replacement: item.text,
+                            originalX: item.x,
+                            originalY: item.y,
+                            originalWidth: item.width,
+                            originalHeight: item.height,
+                          }),
+                          changed: Boolean(edit),
+                        };
+                        return (
+                          <Fragment key={`pdf-text-${item.id}`}>
+                            {edit && (
+                              <Rect
+                                x={edit.originalX}
+                                y={edit.originalY}
+                                width={edit.originalWidth}
+                                height={edit.originalHeight}
+                                fill="white"
+                                listening={false}
+                              />
+                            )}
+                            <EditablePdfTextBox
+                              item={current}
+                              selected={selectedPdfTextId === item.id}
+                              onSelect={() => selectPdfText(item)}
+                              onChange={updatePdfTextEdit}
+                            />
+                          </Fragment>
+                        );
+                      })}
+                      {formWidgets.map((widget) => {
+                        const edit = formEdits.find((item) => item.name === widget.name);
+                        const value = edit?.value ?? widget.value;
+                        const hasEdit = Boolean(edit);
+                        return (
+                          <Fragment key={`form-${widget.id}`}>
+                            <Rect
+                              x={widget.x}
+                              y={widget.y}
+                              width={widget.width}
+                              height={widget.height}
+                              fill={hasEdit ? "white" : "rgba(49, 94, 232, 0.025)"}
+                              stroke="rgba(49, 94, 232, 0.45)"
+                              strokeWidth={0.8}
+                              listening={false}
+                            />
+                            {hasEdit && (widget.type === "dropdown" || widget.type === "text") && typeof value === "string" && (
+                              <KonvaText
+                                x={widget.x + 3}
+                                y={widget.y + 2}
+                                width={Math.max(0, widget.width - 6)}
+                                height={Math.max(0, widget.height - 4)}
+                                text={value}
+                                fontSize={Math.max(8, Math.min(12, widget.height * 0.7))}
+                                fill="#263247"
+                                listening={false}
+                              />
+                            )}
+                            {hasEdit && widget.type === "checkbox" && value === true && (
+                              <KonvaText
+                                x={widget.x + 1}
+                                y={widget.y - 1}
+                                width={widget.width}
+                                height={widget.height}
+                                text="✓"
+                                fontSize={Math.max(8, widget.height)}
+                                fill="#263247"
+                                listening={false}
+                              />
+                            )}
+                            {hasEdit && widget.type === "radio" && value === widget.option && (
+                              <KonvaText
+                                x={widget.x + 1}
+                                y={widget.y - 1}
+                                width={widget.width}
+                                height={widget.height}
+                                text="●"
+                                fontSize={Math.max(7, widget.height * 0.6)}
+                                fill="#263247"
+                                listening={false}
+                              />
+                            )}
+                          </Fragment>
+                        );
+                      })}
+                      {imageItems.map((item) => {
+                        const edit = imageEdits.find((candidate) => candidate.id === item.id);
+                        const current = edit ?? { ...item, isNew: false, deleted: false };
+                        return (
+                          <Fragment key={`image-${item.id}`}>
+                            {!edit && (
+                              <Rect
+                                x={item.x}
+                                y={item.y}
+                                width={item.width}
+                                height={item.height}
+                                fill="rgba(49, 94, 232, 0.015)"
+                                stroke={selectedImageId === item.id ? "#315ee8" : "rgba(49, 94, 232, 0.3)"}
+                                strokeWidth={selectedImageId === item.id ? 2 : 0.7}
+                                onClick={() => selectImage(item)}
+                                onTap={() => selectImage(item)}
+                              />
+                            )}
+                            {edit && (
+                              <Rect
+                                x={item.x}
+                                y={item.y}
+                                width={item.width}
+                                height={item.height}
+                                fill="white"
+                                listening={false}
+                              />
+                            )}
+                            {!current.deleted && (edit || selectedImageId === item.id) && (
+                              <EditableImage
+                                item={current}
+                                selected={selectedImageId === item.id}
+                                onSelect={() => selectImage(item)}
+                                onChange={updateImageGeometry}
+                              />
+                            )}
+                          </Fragment>
+                        );
+                      })}
+                      {imageEdits.filter((edit) => edit.isNew && edit.page === page).map((item) => (
+                        <EditableImage
+                          key={`new-image-${item.id}`}
+                          item={item}
+                          selected={selectedImageId === item.id}
+                          onSelect={() => setSelectedImageId(item.id)}
+                          onChange={updateImageGeometry}
                         />
-                      );
-                    })}
+                      ))}
                       {textBoxes.map((item) => (
                         <EditableTextBox
                           key={item.id}
@@ -997,6 +1914,7 @@ async function applyTextChanges() {
                           onSelect={() => {
                             setSelectedTextId(item.id);
                             setSelectedPdfTextId(null);
+                            setSelectedImageId(null);
                           }}
                           onChange={(next) =>
                             setTextBoxes((current) =>

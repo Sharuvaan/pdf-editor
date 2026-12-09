@@ -1,0 +1,95 @@
+/* PDF text-box editing layer */
+
+.pdf-canvas-layer {
+  position: relative;
+  flex: none;
+  margin: 0 auto;
+  line-height: 0;
+}
+
+.pdf-canvas-layer > canvas:first-child {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: white;
+  box-shadow: 0 4px 20px #24324918;
+}
+
+.pdf-canvas-layer .konvajs-content {
+  position: absolute !important;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  line-height: normal;
+}
+
+.pdf-canvas-layer .konvajs-content canvas {
+  display: block;
+}
+
+.text-editor-tools {
+  overflow: visible;
+}
+
+.editor-label {
+  display: block;
+  margin-top: 15px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #455065;
+}
+
+.editor-label input,
+.editor-label textarea,
+.editor-label select {
+  margin-top: 7px;
+  width: 100%;
+}
+
+.editor-label input[type="color"] {
+  height: 42px;
+  padding: 4px;
+  cursor: pointer;
+}
+
+.editor-label select {
+  display: block;
+  padding: 10px;
+  border: 1px solid #e0e4eb;
+  border-radius: 8px;
+  background: white;
+  color: #263247;
+}
+
+.format-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.format-controls label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.format-controls input[type="checkbox"] {
+  display: inline-block;
+  width: auto;
+  margin: 0;
+  padding: 0;
+}
+
+.editor-hint {
+  margin-top: 14px !important;
+  padding: 10px;
+  border-radius: 8px;
+  background: #f3f6fc;
+  color: #65718a !important;
+  font-size: 10px !important;
+  line-height: 1.6 !important;
+}
