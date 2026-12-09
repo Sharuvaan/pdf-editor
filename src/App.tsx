@@ -135,6 +135,11 @@ type EditablePdfText = PdfTextEdit & { changed: boolean };
 
 type Transform = [number, number, number, number, number, number];
 
+type ImageExportSettings = {
+  dpi: number;
+  jpegQuality: number;
+};
+
 function multiplyTransforms(left: number[], right: number[]): Transform {
   return [
     left[0] * right[0] + left[2] * right[1],
@@ -181,7 +186,13 @@ function viewportRectToPdf(
   };
 }
 
-async function rotateImageDataUrl(dataUrl: string, rotation: number): Promise<string> {
+async function prepareImageForExport(
+  dataUrl: string,
+  rotation: number,
+  pdfWidth: number,
+  pdfHeight: number,
+  settings: ImageExportSettings
+): Promise<string> {
   const image = new window.Image();
   await new Promise<void>((resolve, reject) => {
     image.onload = () => resolve();
@@ -189,18 +200,33 @@ async function rotateImageDataUrl(dataUrl: string, rotation: number): Promise<st
     image.src = dataUrl;
   });
   const normalizedRotation = ((rotation % 360) + 360) % 360;
-  if (normalizedRotation === 0) return dataUrl;
-  const radians = (normalizedRotation * Math.PI) / 180;
   const swap = normalizedRotation === 90 || normalizedRotation === 270;
+  const rotatedWidth = swap ? image.naturalHeight : image.naturalWidth;
+  const rotatedHeight = swap ? image.naturalWidth : image.naturalHeight;
+  const maxWidth = Math.max(1, Math.ceil((Math.abs(pdfWidth) / 72) * settings.dpi));
+  const maxHeight = Math.max(1, Math.ceil((Math.abs(pdfHeight) / 72) * settings.dpi));
+  const scale = Math.min(1, maxWidth / rotatedWidth, maxHeight / rotatedHeight);
   const canvas = document.createElement("canvas");
-  canvas.width = swap ? image.naturalHeight : image.naturalWidth;
-  canvas.height = swap ? image.naturalWidth : image.naturalHeight;
+  canvas.width = Math.max(1, Math.round(rotatedWidth * scale));
+  canvas.height = Math.max(1, Math.round(rotatedHeight * scale));
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Image processing is unavailable in this browser.");
+  if (dataUrl.startsWith("data:image/jpeg")) {
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
   context.translate(canvas.width / 2, canvas.height / 2);
-  context.rotate(radians);
-  context.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2);
-  return canvas.toDataURL("image/png");
+  context.rotate((normalizedRotation * Math.PI) / 180);
+  context.drawImage(
+    image,
+    -image.naturalWidth * scale / 2,
+    -image.naturalHeight * scale / 2,
+    image.naturalWidth * scale,
+    image.naturalHeight * scale
+  );
+  return dataUrl.startsWith("data:image/jpeg")
+    ? canvas.toDataURL("image/jpeg", settings.jpegQuality)
+    : canvas.toDataURL("image/png");
 }
 
 function extractImageBounds(
@@ -283,7 +309,7 @@ async function normalizeImageFile(file: File): Promise<string> {
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Image processing is unavailable in this browser.");
     context.drawImage(image, 0, 0);
-    return canvas.toDataURL("image/png");
+    return canvas.toDataURL(file.type === "image/jpeg" ? "image/jpeg" : "image/png", 1);
   } finally {
     URL.revokeObjectURL(sourceUrl);
   }
@@ -617,6 +643,12 @@ function App() {
   ]);
   const [pageRotation, setPageRotation] = useState(0);
   const [showDrafts, setShowDrafts] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [downloadDialogOpen, setDownloadDialogOpen] = useState(false);
+  const [downloadSettings, setDownloadSettings] = useState<ImageExportSettings>({
+    dpi: 300,
+    jpegQuality: 0.9,
+  });
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const wordInputRef = useRef<HTMLInputElement>(null);
@@ -636,6 +668,7 @@ function App() {
   useEffect(() => {
     if (!bytes || !canvasRef.current) return;
     let cancelled = false;
+    let cancelRender: (() => void) | undefined;
     async function renderPage() {
       const task = pdfjs.getDocument({ data: bytes!.slice() });
       const pdf = await task.promise;
@@ -643,8 +676,9 @@ function App() {
       const pdfPage = await pdf.getPage(page + 1);
       if (cancelled || !canvasRef.current) return;
       const base = pdfPage.getViewport({ scale: 1 });
-      const scale = Math.min(1.35, 760 / base.width, 760 / base.height);
+      const scale = Math.min(1.6, 980 / base.width, 980 / base.height);
       const viewport = pdfPage.getViewport({ scale });
+      const pixelRatio = Math.min(window.devicePixelRatio || 1, 3);
       const [textContent, operatorList, editablePdf] = await Promise.all([
         pdfPage.getTextContent(),
         pdfPage.getOperatorList(),
@@ -711,6 +745,7 @@ function App() {
       setViewportScale(viewport.scale);
       const pdfPages = editablePdf.getPages();
       const detectedWidgets: PdfFormWidget[] = [];
+      const skippedRichTextFields: string[] = [];
       for (const field of editablePdf.getForm().getFields()) {
         let type: PdfFormWidget["type"];
         let value: string | boolean;
@@ -724,8 +759,23 @@ function App() {
           value = field.isChecked();
           options = [];
         } else if (field instanceof PDFTextField) {
+          if (field.isRichFormatted()) {
+            skippedRichTextFields.push(field.getName());
+            continue;
+          }
           type = "text";
-          value = field.getText() ?? "";
+          try {
+            value = field.getText() ?? "";
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              error.message.startsWith("Reading rich text fields is not supported:")
+            ) {
+              skippedRichTextFields.push(field.getName());
+              continue;
+            }
+            throw error;
+          }
           options = [];
         } else if (field instanceof PDFRadioGroup) {
           type = "radio";
@@ -761,23 +811,36 @@ function App() {
       }
       setFormWidgets(detectedWidgets);
       const canvas = canvasRef.current;
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
+      canvas.width = Math.ceil(viewport.width * pixelRatio);
+      canvas.height = Math.ceil(viewport.height * pixelRatio);
       setCanvasSize({
         width: viewport.width,
         height: viewport.height,
     });
       setPageViewportTransform([...viewport.transform] as Transform);
       setPageRotation(viewport.rotation);
-      await pdfPage.render({ canvas, canvasContext: canvas.getContext("2d")!, viewport }).promise;
+      const renderTask = pdfPage.render({
+        canvas,
+        canvasContext: canvas.getContext("2d")!,
+        viewport,
+        transform: [pixelRatio, 0, 0, pixelRatio, 0, 0],
+      });
+      cancelRender = () => renderTask.cancel();
+      await renderTask.promise;
       if (cancelled) return;
 
       const detectedImages = extractImageBounds(operatorList, viewport);
       const extractedImages: PdfImageItem[] = detectedImages.flatMap((bounds, index) => {
-        const left = Math.floor(bounds.x);
-        const top = Math.floor(bounds.y);
-        const width = Math.min(canvas.width - left, Math.ceil(bounds.x + bounds.width) - left);
-        const height = Math.min(canvas.height - top, Math.ceil(bounds.y + bounds.height) - top);
+        const left = Math.floor(bounds.x * pixelRatio);
+        const top = Math.floor(bounds.y * pixelRatio);
+        const width = Math.min(
+          canvas.width - left,
+          Math.ceil((bounds.x + bounds.width) * pixelRatio) - left
+        );
+        const height = Math.min(
+          canvas.height - top,
+          Math.ceil((bounds.y + bounds.height) * pixelRatio) - top
+        );
         if (width < 6 || height < 6) return [];
 
         const crop = document.createElement("canvas");
@@ -807,9 +870,21 @@ function App() {
       });
       setImageItems(extractedImages);
       setSelectedImageId(null);
+      if (skippedRichTextFields.length > 0) {
+        setNotice(
+          `PDF preview is ready. Rich-text fields cannot be edited here: ${skippedRichTextFields.join(", ")}.`
+        );
+      }
     }
-    renderPage().catch((error: unknown) => setNotice(error instanceof Error ? error.message : "Could not render this PDF."));
-    return () => { cancelled = true; };
+    renderPage().catch((error: unknown) => {
+      if (!cancelled) {
+        setNotice(error instanceof Error ? error.message : "Could not render this PDF.");
+      }
+    });
+    return () => {
+      cancelled = true;
+      cancelRender?.();
+    };
   }, [bytes, page]);
 
   useEffect(() => {
@@ -860,7 +935,7 @@ function App() {
     }
     try {
       const loaded = await PDFDocument.load(await file.arrayBuffer());
-      setBytes(new Uint8Array(await loaded.save()));
+      setBytes(new Uint8Array(await loaded.save({ updateFieldAppearances: false })));
       setFileName(file.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
@@ -880,6 +955,34 @@ function App() {
     }
   }
 
+  function discardCurrentDocument() {
+    if (!window.confirm("Discard this document and all unsaved edits?")) return;
+    setBytes(null);
+    setFileName("");
+    setPage(0);
+    setPageCount(0);
+    setTextBoxes([]);
+    setSelectedTextId(null);
+    setPdfTextItems([]);
+    setSelectedPdfTextId(null);
+    setPdfTextEdits([]);
+    setFormWidgets([]);
+    setFormEdits([]);
+    setImageItems([]);
+    setImageEdits([]);
+    setSelectedImageId(null);
+    setCanvasSize({ width: 0, height: 0 });
+    setViewportScale(1);
+    setPageViewportTransform([1, 0, 0, -1, 0, 0]);
+    setPageRotation(0);
+    setSidebarCollapsed(false);
+    setDownloadDialogOpen(false);
+    setShowDrafts(false);
+    setNotice("");
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    if (wordInputRef.current) wordInputRef.current.value = "";
+  }
+
   async function updatePdf(edit: (pdf: PDFDocument) => void | Promise<void>) {
     if (!bytes) return;
     if (hasPendingDocumentChanges) {
@@ -889,7 +992,7 @@ function App() {
     try {
       const pdf = await PDFDocument.load(bytes);
       await edit(pdf);
-      const next = new Uint8Array(await pdf.save());
+      const next = new Uint8Array(await pdf.save({ updateFieldAppearances: false }));
       setBytes(next);
       setPageCount(pdf.getPageCount());
       setPage(Math.min(page, pdf.getPageCount() - 1));
@@ -1097,10 +1200,8 @@ async function addOrReplaceImage(event: ChangeEvent<HTMLInputElement>) {
   }
 }
 
-async function applyDocumentChanges() {
-  if (!bytes || !hasPendingDocumentChanges) return;
-
-  try {
+async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array> {
+  if (!bytes) throw new Error("Open a PDF before applying changes.");
     const pdf = await PDFDocument.load(bytes);
 
     const fonts = {
@@ -1164,12 +1265,21 @@ async function applyDocumentChanges() {
         });
       }
       if (!edit.deleted) {
-        const imageData = await rotateImageDataUrl(edit.dataUrl, -edit.rotation);
-        const embeddedImage = await pdf.embedPng(imageDataUrlToBytes(imageData));
         const destination = viewportRectToPdf(
           { x: edit.x, y: edit.y, width: edit.width, height: edit.height },
           edit.viewportTransform
         );
+        const imageData = await prepareImageForExport(
+          edit.dataUrl,
+          -edit.rotation,
+          destination.width,
+          destination.height,
+          settings
+        );
+        const imageBytes = imageDataUrlToBytes(imageData);
+        const embeddedImage = imageData.startsWith("data:image/jpeg")
+          ? await pdf.embedJpg(imageBytes)
+          : await pdf.embedPng(imageBytes);
         target.drawImage(embeddedImage, destination);
       }
     }
@@ -1184,23 +1294,27 @@ async function applyDocumentChanges() {
           }
           if (edit.value) field.select(edit.value);
           else field.clear();
+          field.updateAppearances(fonts.regular);
         } else if (edit.type === "checkbox" && field instanceof PDFCheckBox) {
           if (typeof edit.value !== "boolean") {
             throw new Error(`Invalid value for checkbox "${edit.name}".`);
           }
           if (edit.value) field.check();
           else field.uncheck();
+          field.updateAppearances();
         } else if (edit.type === "text" && field instanceof PDFTextField) {
           if (typeof edit.value !== "string") {
             throw new Error(`Invalid value for text field "${edit.name}".`);
           }
           field.setText(edit.value);
+          field.updateAppearances(fonts.regular);
         } else if (edit.type === "radio" && field instanceof PDFRadioGroup) {
           if (typeof edit.value !== "string") {
             throw new Error(`Invalid value for radio group "${edit.name}".`);
           }
           if (edit.value) field.select(edit.value);
           else field.clear();
+          field.updateAppearances();
         } else {
           throw new Error(`Unsupported PDF field "${edit.name}".`);
         }
@@ -1255,23 +1369,52 @@ async function applyDocumentChanges() {
       }
     }
 
-    const next = new Uint8Array(await pdf.save());
+    return new Uint8Array(await pdf.save({ updateFieldAppearances: false }));
+}
 
+function clearPendingDocumentEdits() {
+  setTextBoxes([]);
+  setSelectedTextId(null);
+  setPdfTextEdits([]);
+  setSelectedPdfTextId(null);
+  setFormEdits([]);
+  setImageEdits([]);
+  setSelectedImageId(null);
+}
+
+async function applyDocumentChanges() {
+  if (!bytes || !hasPendingDocumentChanges) return;
+  setBusy(true);
+  try {
+    const next = await buildEditedPdf(downloadSettings);
     setBytes(next);
-    setTextBoxes([]);
-    setSelectedTextId(null);
-    setPdfTextEdits([]);
-    setSelectedPdfTextId(null);
-    setFormEdits([]);
-    setImageEdits([]);
-    setSelectedImageId(null);
+    clearPendingDocumentEdits();
     setNotice("Document changes applied to the PDF.");
   } catch (error) {
-    setNotice(
-      error instanceof Error
-        ? error.message
-        : "Could not apply document changes."
-    );
+    setNotice(error instanceof Error ? error.message : "Could not apply document changes.");
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function downloadWithSettings() {
+  if (!bytes) return;
+  setBusy(true);
+  try {
+    const output = hasPendingDocumentChanges
+      ? await buildEditedPdf(downloadSettings)
+      : bytes;
+    if (hasPendingDocumentChanges) {
+      setBytes(output);
+      clearPendingDocumentEdits();
+    }
+    downloadPdf(output, fileName || "edited.pdf");
+    setDownloadDialogOpen(false);
+    setNotice("PDF downloaded. Existing text, vector content, and form fields were preserved.");
+  } catch (error) {
+    setNotice(error instanceof Error ? error.message : "Could not download this PDF.");
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -1308,7 +1451,7 @@ async function applyDocumentChanges() {
       const storagePath = snapshot.data()?.storagePath as string | undefined;
       if (!storagePath) throw new Error("Draft file reference is missing.");
       const loaded = await PDFDocument.load(await getBytes(ref(storage, storagePath)));
-      setBytes(new Uint8Array(await loaded.save()));
+      setBytes(new Uint8Array(await loaded.save({ updateFieldAppearances: false })));
       setFileName(draft.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
@@ -1360,7 +1503,10 @@ async function applyDocumentChanges() {
     const output = await PDFDocument.create();
     const [copied] = await output.copyPages(source, [page]);
     output.addPage(copied);
-    downloadPdf(new Uint8Array(await output.save()), `${fileName.replace(/\.pdf$/i, "")}-page-${page + 1}.pdf`);
+    downloadPdf(
+      new Uint8Array(await output.save({ updateFieldAppearances: false })),
+      `${fileName.replace(/\.pdf$/i, "")}-page-${page + 1}.pdf`
+    );
   }
 
   async function movePage(direction: -1 | 1) {
@@ -1376,7 +1522,7 @@ async function applyDocumentChanges() {
       const reordered = await PDFDocument.create();
       const copied = await reordered.copyPages(pdf, order);
       copied.forEach((item) => reordered.addPage(item));
-      setBytes(new Uint8Array(await reordered.save()));
+      setBytes(new Uint8Array(await reordered.save({ updateFieldAppearances: false })));
       setPage(page + direction);
       setNotice("Page order updated.");
     } catch (error) {
@@ -1431,6 +1577,7 @@ async function applyDocumentChanges() {
   );
   const selectedImageEdit = imageEdits.find((edit) => edit.id === selectedImageId);
   const selectedImage = imageItems.find((item) => item.id === selectedImageId);
+  const hasPendingImageChanges = imageEdits.some((edit) => !edit.deleted);
   const hasPendingDocumentChanges =
     textBoxes.length > 0 ||
     pdfTextEdits.length > 0 ||
@@ -1469,10 +1616,14 @@ async function applyDocumentChanges() {
         <nav><button className="nav-link" onClick={() => setShowDrafts(!showDrafts)}>My drafts <span className="draft-count">{drafts.length}</span></button></nav>
         <div className="account"><span className="account-email">{user.email}</span><button className="text-button" onClick={() => auth && signOut(auth)}>Sign out</button></div>
       </header>
-      <main className="workspace">
+      <main className={bytes ? "workspace workspace-editor" : "workspace"}>
         <section className="welcome">
           <div><p className="eyebrow">DOCUMENT STUDIO</p><h1>{showDrafts ? "Your drafts" : fileName || "Make it a paperless day."}</h1><p className="subtle">{showDrafts ? "Pick up right where you left off." : bytes ? `${pageCount} ${pageCount === 1 ? "page" : "pages"} · Changes stay in your browser until you save.` : "Everything you need to shape a document, all in one friendly space."}</p></div>
-          {!showDrafts && <div className="actions"><button className="secondary" onClick={() => wordInputRef.current?.click()}>⇧ Convert Word</button><button className="primary" onClick={() => fileInputRef.current?.click()}>＋ Open a PDF</button></div>}
+          {!showDrafts && <div className="actions">
+            {bytes && <button className="danger" disabled={busy} onClick={discardCurrentDocument}>Discard & return home</button>}
+            <button className="secondary" onClick={() => wordInputRef.current?.click()}>⇧ Convert Word</button>
+            <button className="primary" onClick={() => fileInputRef.current?.click()}>＋ Open a PDF</button>
+          </div>}
           <input ref={fileInputRef} hidden type="file" accept="application/pdf,.pdf" onChange={(e) => void acceptPdf(e.target.files?.[0])} />
           <input ref={wordInputRef} hidden type="file" accept=".docx" onChange={(e) => void convertWord(e)} />
           <input ref={imageInputRef} hidden type="file" accept="image/png,image/jpeg" onChange={(e) => void addOrReplaceImage(e)} />
@@ -1484,9 +1635,20 @@ async function applyDocumentChanges() {
               drafts.map((draft) => <article className="draft-card" key={draft.id}><div className="draft-icon">PDF</div><div className="draft-info"><strong>{draft.name}</strong><span>{draft.pageCount} pages{draft.updatedAt ? ` · Updated ${draft.updatedAt.toDate().toLocaleDateString()}` : ""}</span></div><div className="draft-actions"><button className="primary" onClick={() => void openDraft(draft)}>Open</button><button className="icon-button" aria-label={`Delete ${draft.name}`} onClick={() => void removeDraft(draft)}>×</button></div></article>)}
           </section>
         ) : bytes ? (
-          <section className="editor">
-            <aside className="tool-panel">
-              <div className="panel-heading"><span>EDIT TOOLS</span><span className="pill">{pageCount} pages</span></div>
+          <section className={`editor${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+            <aside className={`tool-panel${sidebarCollapsed ? " is-collapsed" : ""}`}>
+              <div className="panel-heading">
+                <span>EDIT TOOLS</span>
+                <span className="pill">{pageCount} pages</span>
+                <button
+                  className="icon-button sidebar-toggle"
+                  aria-label={sidebarCollapsed ? "Expand editing sidebar" : "Collapse editing sidebar"}
+                  title={sidebarCollapsed ? "Expand editing sidebar" : "Collapse editing sidebar"}
+                  onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+                >
+                  {sidebarCollapsed ? "›" : "‹"}
+                </button>
+              </div>
               <div className="tool-section text-editor-tools">
                 <h3>Text editor</h3>
                 <p>Select existing text to replace or remove it, or add a new text box.</p>
@@ -1715,26 +1877,35 @@ async function applyDocumentChanges() {
                 )}
 
                 {hasPendingDocumentChanges && (
-                  <button className="primary full" onClick={() => void applyDocumentChanges()}>
+                  <button className="primary full" disabled={busy} onClick={() => void applyDocumentChanges()}>
                     Apply all changes
                   </button>
                 )}
 
                 <p className="editor-hint">
-                  Select text or an image on the page to move or resize it. Apply changes
-                  before saving or downloading.
+                  Select text or an image on the page to move or resize it. Downloading can
+                  apply pending edits using your selected image quality.
                 </p>
               </div>
               <div className="tool-section"><h3>Organize pages</h3><p>Changes apply to page {page + 1}.</p><div className="button-row"><button className="secondary" disabled={page === 0} onClick={() => void movePage(-1)}>↑ Move up</button><button className="secondary" disabled={page >= pageCount - 1} onClick={() => void movePage(1)}>↓ Move down</button></div><button className="secondary full" onClick={() => void extractPage()}>↗ Extract this page</button><button className="danger full" disabled={pageCount <= 1} onClick={() => void updatePdf((pdf) => { pdf.removePage(page); })}>− Remove this page</button><button className="secondary full" onClick={() => void updatePdf((pdf) => { pdf.addPage(); })}>＋ Add blank page</button></div>
-              <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" onClick={() => hasPendingDocumentChanges ? setNotice("Apply pending changes before downloading.") : downloadPdf(bytes, fileName || "edited.pdf")}>↓ Download PDF</button></div>
+              <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" disabled={busy} onClick={() => setDownloadDialogOpen(true)}>↓ Download PDF</button></div>
             </aside>
-            
-            <div className="paper-wrap">
+
+            <div className="preview-area">
+              <div className="preview-toolbar">
+                <div className="page-controls">
+                  <button className="icon-button" aria-label="Previous page" disabled={page <= 0} onClick={() => setPage((current) => Math.max(0, current - 1))}>‹</button>
+                  <span>PAGE {page + 1} OF {pageCount}</span>
+                  <button className="icon-button" aria-label="Next page" disabled={page >= pageCount - 1} onClick={() => setPage((current) => Math.min(pageCount - 1, current + 1))}>›</button>
+                </div>
+                <span className="preview-resolution">High quality preview</span>
+              </div>
+              <div className="paper-wrap">
               <div
                 className="pdf-canvas-layer"
                 style={{
-                  width: canvasSize.width || 760,
-                  maxWidth: "100%",
+                  width: "100%",
+                  maxWidth: 1400,
                 }}
               >
                 <canvas ref={canvasRef} />
@@ -1929,10 +2100,76 @@ async function applyDocumentChanges() {
                   </Stage>
                 )}
               </div>
+              </div>
             </div>
           </section>
         ) : (
           <section className="welcome-panel"><div className="welcome-copy"><span className="illustration">▤</span><h2>Your documents, thoughtfully organized.</h2><p>Open a PDF to add text, rearrange or remove pages, extract a page, and save your work as a draft.</p><div className="button-row"><button className="primary" onClick={() => fileInputRef.current?.click()}>Choose a PDF</button><button className="secondary" onClick={() => wordInputRef.current?.click()}>Convert a Word file</button></div></div><div className="feature-list"><div><span>✎</span><strong>Make it yours</strong><small>Add text to any page and download the result.</small></div><div><span>▦</span><strong>Stay organized</strong><small>Reorder, extract, add, or remove pages.</small></div><div><span>♡</span><strong>Pick up later</strong><small>Save drafts securely to your account.</small></div></div></section>
+        )}
+        {downloadDialogOpen && bytes && (
+          <div className="dialog-backdrop">
+            <section className="download-dialog" role="dialog" aria-modal="true" aria-labelledby="download-dialog-title">
+              <div className="dialog-heading">
+                <div>
+                  <p className="eyebrow">EXPORT SETTINGS</p>
+                  <h2 id="download-dialog-title">Download PDF</h2>
+                </div>
+                <button className="icon-button" aria-label="Close download settings" onClick={() => setDownloadDialogOpen(false)}>×</button>
+              </div>
+              <p className="subtle">
+                Your PDF remains vector-based and searchable. These options only affect images in
+                edits that have not yet been applied.
+              </p>
+              {hasPendingImageChanges ? (
+                <>
+                  <label className="editor-label">
+                    Image resolution
+                    <select
+                      value={downloadSettings.dpi}
+                      onChange={(event) => setDownloadSettings((current) => ({
+                        ...current,
+                        dpi: Number(event.target.value),
+                      }))}
+                    >
+                      <option value={150}>Screen (150 DPI)</option>
+                      <option value={300}>High (300 DPI)</option>
+                      <option value={600}>Print (600 DPI)</option>
+                    </select>
+                  </label>
+                  <label className="editor-label">
+                    JPEG quality
+                    <select
+                      value={downloadSettings.jpegQuality}
+                      onChange={(event) => setDownloadSettings((current) => ({
+                        ...current,
+                        jpegQuality: Number(event.target.value),
+                      }))}
+                    >
+                      <option value={0.75}>Smaller file (75%)</option>
+                      <option value={0.9}>High quality (90%)</option>
+                      <option value={0.98}>Maximum quality (98%)</option>
+                    </select>
+                  </label>
+                  <p className="editor-hint">
+                    Image resolution is capped by the source image. JPEG quality applies to JPEG
+                    images; PNG images stay lossless.
+                  </p>
+                </>
+              ) : (
+                <p className="editor-hint">
+                  There are no unapplied image edits, so the existing image data will be preserved
+                  unchanged. Make image edits before downloading to choose their export resolution
+                  and quality.
+                </p>
+              )}
+              <div className="button-row dialog-actions">
+                <button className="secondary" disabled={busy} onClick={() => setDownloadDialogOpen(false)}>Cancel</button>
+                <button className="primary" disabled={busy} onClick={() => void downloadWithSettings()}>
+                  {busy ? "Preparing PDF…" : hasPendingDocumentChanges ? "Apply & download" : "Download"}
+                </button>
+              </div>
+            </section>
+          </div>
         )}
         <footer>Private by design · Your documents are stored in your account</footer>
       </main>
