@@ -61,6 +61,8 @@ type Draft = {
   updatedAt?: { toDate: () => Date };
 };
 
+type TextBoxFontFamily = "Arial" | "Times New Roman" | "Courier New";
+
 type TextBox = {
   id: string;
   text: string;
@@ -68,6 +70,7 @@ type TextBox = {
   y: number;
   width: number;
   fontSize: number;
+  fontFamily: TextBoxFontFamily;
   color: string;
   bold: boolean;
   italic: boolean;
@@ -591,11 +594,13 @@ function EditableTextBox({
   item,
   selected,
   onSelect,
+  onEdit,
   onChange,
 }: {
   item: TextBox;
   selected: boolean;
   onSelect: () => void;
+  onEdit: () => void;
   onChange: (next: TextBox) => void;
 }) {
   const textRef = useRef<Konva.Text>(null);
@@ -617,6 +622,7 @@ function EditableTextBox({
         width={item.width}
         text={item.text}
         fontSize={item.fontSize}
+        fontFamily={item.fontFamily}
         fill={item.color}
         fontStyle={
           item.bold && item.italic
@@ -632,6 +638,8 @@ function EditableTextBox({
         draggable
         onClick={onSelect}
         onTap={onSelect}
+        onDblClick={onEdit}
+        onDblTap={onEdit}
         onDragEnd={(event) => {
           onChange({
             ...item,
@@ -680,6 +688,105 @@ function EditableTextBox({
   );
 }
 
+function EditableInkSignature({
+  markup,
+  selected,
+  onSelect,
+  onChange,
+}: {
+  markup: PdfMarkup;
+  selected: boolean;
+  onSelect: () => void;
+  onChange: (next: PdfMarkup) => void;
+}) {
+  const groupRef = useRef<Konva.Group>(null);
+  const transformerRef = useRef<Konva.Transformer>(null);
+  const localPoints = markup.points.map((coordinate, index) =>
+    coordinate - (index % 2 === 0 ? markup.x : markup.y)
+  );
+  const boundsWidth = Math.max(12, markup.width);
+  const boundsHeight = Math.max(12, markup.height);
+
+  useEffect(() => {
+    if (!selected || !groupRef.current || !transformerRef.current) return;
+    transformerRef.current.nodes([groupRef.current]);
+    transformerRef.current.getLayer()?.batchDraw();
+  }, [selected]);
+
+  return (
+    <>
+      <Group
+        ref={groupRef}
+        x={markup.x}
+        y={markup.y}
+        draggable
+        onClick={onSelect}
+        onTap={onSelect}
+        onDragStart={onSelect}
+        onDragEnd={(event) => {
+          const x = event.target.x();
+          const y = event.target.y();
+          const deltaX = x - markup.x;
+          const deltaY = y - markup.y;
+          onChange({
+            ...markup,
+            x,
+            y,
+            points: markup.points.map((coordinate, index) =>
+              coordinate + (index % 2 === 0 ? deltaX : deltaY)
+            ),
+          });
+        }}
+        onTransformEnd={() => {
+          const node = groupRef.current;
+          if (!node) return;
+          const scaleX = node.scaleX();
+          const scaleY = node.scaleY();
+          const x = node.x();
+          const y = node.y();
+          node.scaleX(1);
+          node.scaleY(1);
+          onChange({
+            ...markup,
+            x,
+            y,
+            width: Math.max(4, markup.width * scaleX),
+            height: Math.max(4, markup.height * scaleY),
+            points: localPoints.map((coordinate, index) =>
+              (coordinate * (index % 2 === 0 ? scaleX : scaleY)) +
+              (index % 2 === 0 ? x : y)
+            ),
+          });
+        }}
+      >
+        <Rect
+          width={boundsWidth}
+          height={boundsHeight}
+          fill="rgba(49, 94, 232, 0.001)"
+        />
+        <KonvaLine
+          points={localPoints}
+          stroke={markup.color}
+          strokeWidth={3}
+          lineCap="round"
+          lineJoin="round"
+        />
+      </Group>
+      {selected && (
+        <Transformer
+          ref={transformerRef}
+          rotateEnabled={false}
+          keepRatio
+          enabledAnchors={["top-left", "top-right", "bottom-left", "bottom-right"]}
+          boundBoxFunc={(oldBox, newBox) =>
+            newBox.width < 20 || newBox.height < 20 ? oldBox : newBox
+          }
+        />
+      )}
+    </>
+  );
+}
+
 function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -697,6 +804,7 @@ function App() {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [textBoxes, setTextBoxes] = useState<TextBox[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [editingTextBoxId, setEditingTextBoxId] = useState<string | null>(null);
   const [pdfTextItems, setPdfTextItems] = useState<PdfTextItem[]>([]);
   const [selectedPdfTextId, setSelectedPdfTextId] = useState<string | null>(null);
   const [pdfTextEdits, setPdfTextEdits] = useState<PdfTextEdit[]>([]);
@@ -1110,6 +1218,7 @@ function App() {
       setPage(0);
       setTextBoxes([]);
       setSelectedTextId(null);
+      setEditingTextBoxId(null);
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
       setFormEdits([]);
@@ -1143,6 +1252,7 @@ function App() {
     setPageCount(0);
     setTextBoxes([]);
     setSelectedTextId(null);
+    setEditingTextBoxId(null);
     setPdfTextItems([]);
     setSelectedPdfTextId(null);
     setPdfTextEdits([]);
@@ -1202,6 +1312,7 @@ function App() {
     y: 40,
     width: 280,
     fontSize: 24,
+    fontFamily: "Arial",
     color: "#1e293b",
     bold: false,
     italic: false,
@@ -1211,6 +1322,7 @@ function App() {
 
   setTextBoxes((current) => [...current, newBox]);
   setSelectedTextId(id);
+  setEditingTextBoxId(null);
   setSelectedImageId(null);
   setSelectedPdfTextId(null);
   setSelectedMarkupId(null);
@@ -1232,11 +1344,27 @@ function deleteSelectedTextBox() {
   );
 
   setSelectedTextId(null);
+  setEditingTextBoxId(null);
+}
+
+function selectTextBox(id: string) {
+  setSelectedTextId(id);
+  setEditingTextBoxId(null);
+  setSelectedPdfTextId(null);
+  setSelectedImageId(null);
+  setSelectedMarkupId(null);
+  setSelectedFormFieldName(null);
+}
+
+function editTextBoxOnPage(id: string) {
+  selectTextBox(id);
+  setEditingTextBoxId(id);
 }
 
 function selectPdfText(item: PdfTextItem) {
   setSelectedPdfTextId(item.id);
   setSelectedTextId(null);
+  setEditingTextBoxId(null);
   setSelectedImageId(null);
   setSelectedMarkupId(null);
 }
@@ -1245,7 +1373,9 @@ function selectPdfMarkup(id: string) {
   setSelectedMarkupId(id);
   setSelectedPdfTextId(null);
   setSelectedTextId(null);
+  setEditingTextBoxId(null);
   setSelectedImageId(null);
+  setSelectedFormFieldName(null);
 }
 
 function removeSelectedMarkup() {
@@ -1312,6 +1442,7 @@ function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
 
 function selectPdfFormField(widget: PdfFormWidget | PendingPdfFormWidget) {
   setSelectedFormFieldName(widget.name);
+  setEditingTextBoxId(null);
   setSelectedTextId(null);
   setSelectedPdfTextId(null);
   setSelectedImageId(null);
@@ -1578,6 +1709,7 @@ function updateImageEdit(item: PdfImageEdit) {
 function selectImage(item: PdfImageItem) {
   setSelectedImageId(item.id);
   setSelectedTextId(null);
+  setEditingTextBoxId(null);
   setSelectedPdfTextId(null);
   setSelectedMarkupId(null);
 }
@@ -1674,6 +1806,37 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
       italic: await pdf.embedFont(StandardFonts.HelveticaOblique),
       boldItalic: await pdf.embedFont(StandardFonts.HelveticaBoldOblique),
     };
+    const textBoxStandardFonts: Record<TextBoxFontFamily, {
+      regular: StandardFonts;
+      bold: StandardFonts;
+      italic: StandardFonts;
+      boldItalic: StandardFonts;
+    }> = {
+      Arial: {
+        regular: StandardFonts.Helvetica,
+        bold: StandardFonts.HelveticaBold,
+        italic: StandardFonts.HelveticaOblique,
+        boldItalic: StandardFonts.HelveticaBoldOblique,
+      },
+      "Times New Roman": {
+        regular: StandardFonts.TimesRoman,
+        bold: StandardFonts.TimesRomanBold,
+        italic: StandardFonts.TimesRomanItalic,
+        boldItalic: StandardFonts.TimesRomanBoldItalic,
+      },
+      "Courier New": {
+        regular: StandardFonts.Courier,
+        bold: StandardFonts.CourierBold,
+        italic: StandardFonts.CourierOblique,
+        boldItalic: StandardFonts.CourierBoldOblique,
+      },
+    };
+    const embeddedFonts = new Map<StandardFonts, typeof fonts.regular>([
+      [StandardFonts.Helvetica, fonts.regular],
+      [StandardFonts.HelveticaBold, fonts.bold],
+      [StandardFonts.HelveticaOblique, fonts.italic],
+      [StandardFonts.HelveticaBoldOblique, fonts.boldItalic],
+    ]);
 
     for (const edit of pdfTextEdits) {
       const target = pdf.getPage(edit.page);
@@ -1914,14 +2077,20 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
     const scale = canvasSize.width / target.getWidth();
 
     for (const box of textBoxes) {
-      const font =
+      const familyFonts = textBoxStandardFonts[box.fontFamily];
+      const standardFont =
         box.bold && box.italic
-          ? fonts.boldItalic
+          ? familyFonts.boldItalic
           : box.bold
-            ? fonts.bold
+            ? familyFonts.bold
             : box.italic
-              ? fonts.italic
-              : fonts.regular;
+              ? familyFonts.italic
+              : familyFonts.regular;
+      let font = embeddedFonts.get(standardFont);
+      if (!font) {
+        font = await pdf.embedFont(standardFont);
+        embeddedFonts.set(standardFont, font);
+      }
 
       const fontSize = box.fontSize / scale;
       const x = box.x / scale;
@@ -1964,6 +2133,7 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
 function clearPendingDocumentEdits() {
   setTextBoxes([]);
   setSelectedTextId(null);
+  setEditingTextBoxId(null);
   setPdfTextEdits([]);
   setSelectedPdfTextId(null);
   setFormEdits([]);
@@ -2057,6 +2227,7 @@ async function downloadWithSettings() {
       setPage(0);
       setTextBoxes([]);
       setSelectedTextId(null);
+      setEditingTextBoxId(null);
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
       setFormEdits([]);
@@ -2221,6 +2392,10 @@ async function downloadWithSettings() {
   const selectedPdfMarkup = pdfMarkups.find(
     (markup) => markup.id === selectedMarkupId && markup.page === page
   );
+  const editingTextBox = textBoxes.find((box) => box.id === editingTextBoxId);
+  const canvasDisplayScale = canvasSize.width > 0
+    ? (canvasRef.current?.clientWidth ?? canvasSize.width) / canvasSize.width
+    : 1;
   const pageFormWidgets = [
     ...formWidgets.filter((widget) => !removedFormFieldNames.includes(widget.name)),
     ...newFormWidgets.filter((widget) => widget.page === page),
@@ -2266,7 +2441,6 @@ async function downloadWithSettings() {
     { type: "text", label: "Text field" },
     { type: "checkbox", label: "Checkbox" },
     { type: "radio", label: "Radio button" },
-    { type: "freeText", label: "Free text" },
     { type: "stickyNote", label: "Sticky note" },
     { type: "highlight", label: "Highlight" },
     { type: "underline", label: "Underline" },
@@ -2293,7 +2467,7 @@ async function downloadWithSettings() {
     {
       label: "Text & markup",
       tools: addTools.filter((tool) =>
-        ["freeText", "stickyNote", "highlight", "underline", "strikeout", "stamp"].includes(tool.type)
+        ["stickyNote", "highlight", "underline", "strikeout", "stamp"].includes(tool.type)
       ),
     },
     {
@@ -2594,6 +2768,7 @@ async function downloadWithSettings() {
 
                 {selectedTextId && (
                   <>
+                    <p className="editor-hint">Double-click the text on the PDF to edit it in place.</p>
                     <label className="editor-label">
                       Text content
                       <textarea
@@ -2622,6 +2797,24 @@ async function downloadWithSettings() {
                           })
                         }
                       />
+                    </label>
+
+                    <label className="editor-label">
+                      Font
+                      <select
+                        value={
+                          textBoxes.find((item) => item.id === selectedTextId)?.fontFamily ?? "Arial"
+                        }
+                        onChange={(e) =>
+                          updateTextBox(selectedTextId, {
+                            fontFamily: e.target.value as TextBoxFontFamily,
+                          })
+                        }
+                      >
+                        <option value="Arial">Arial</option>
+                        <option value="Times New Roman">Times New Roman</option>
+                        <option value="Courier New">Courier New</option>
+                      </select>
                     </label>
 
                     <label className="editor-label">
@@ -2861,12 +3054,8 @@ async function downloadWithSettings() {
                           key={item.id}
                           item={item}
                           selected={selectedTextId === item.id}
-                          onSelect={() => {
-                            setSelectedTextId(item.id);
-                            setSelectedPdfTextId(null);
-                            setSelectedImageId(null);
-                            setSelectedMarkupId(null);
-                          }}
+                          onSelect={() => selectTextBox(item.id)}
+                          onEdit={() => editTextBoxOnPage(item.id)}
                           onChange={(next) =>
                             setTextBoxes((current) =>
                               current.map((box) =>
@@ -2880,14 +3069,16 @@ async function downloadWithSettings() {
                         const points = markup.points;
                         if (markup.type === "inkSignature") {
                           return (
-                            <KonvaLine
+                            <EditableInkSignature
                               key={markup.id}
-                              points={points}
-                              stroke={markup.color}
-                              strokeWidth={3}
-                              lineCap="round"
-                              lineJoin="round"
-                              listening={false}
+                              markup={markup}
+                              selected={selectedMarkupId === markup.id}
+                              onSelect={() => selectPdfMarkup(markup.id)}
+                              onChange={(next) =>
+                                setPdfMarkups((current) =>
+                                  current.map((item) => item.id === next.id ? next : item)
+                                )
+                              }
                             />
                           );
                         }
@@ -2995,6 +3186,7 @@ async function downloadWithSettings() {
                         );
                       })}
                       {pdfMarkups.filter((item) => item.page === page).map((markup) => {
+                        if (markup.type === "inkSignature") return null;
                         const selected = selectedMarkupId === markup.id;
                         const padding = 10;
                         const hitWidth = Math.max(24, markup.width);
@@ -3053,7 +3245,7 @@ async function downloadWithSettings() {
                   </Stage>
                 )}
                 <div
-                  className={`pdf-form-overlay${placementTool ? " is-placing" : ""}`}
+                  className={`pdf-form-overlay${placementTool ? " is-placing" : ""}${placementTool === "inkSignature" ? " is-ink-signature" : ""}`}
                   aria-label="Interactive PDF fields"
                   onPointerDown={startPlacement}
                   onPointerMove={movePlacement}
@@ -3180,7 +3372,24 @@ async function downloadWithSettings() {
                     </button>
                   </div>
                 )}
-                {placementPreview && (
+                {placementPreview?.type === "inkSignature" && (
+                  <svg
+                    className="placement-ink-preview"
+                    viewBox={`0 0 ${canvasSize.width} ${canvasSize.height}`}
+                    preserveAspectRatio="none"
+                    aria-hidden="true"
+                  >
+                    <polyline
+                      points={placementPreview.points.map((coordinate) => coordinate.toFixed(2)).join(",")}
+                      fill="none"
+                      stroke={annotationColor}
+                      strokeWidth="3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                )}
+                {placementPreview && placementPreview.type !== "inkSignature" && (
                   <div
                     className="placement-hint"
                     style={{
@@ -3192,6 +3401,36 @@ async function downloadWithSettings() {
                   />
                 )}
                 </div>
+                {editingTextBox && canvasSize.width > 0 && (
+                  <textarea
+                    className="pdf-inline-text-editor"
+                    aria-label="Edit text box content on the PDF"
+                    autoFocus
+                    rows={2}
+                    value={editingTextBox.text}
+                    style={{
+                      left: `${(editingTextBox.x / canvasSize.width) * 100}%`,
+                      top: `${(editingTextBox.y / canvasSize.height) * 100}%`,
+                      width: `${(editingTextBox.width / canvasSize.width) * 100}%`,
+                      minHeight: `${Math.max(42, editingTextBox.fontSize * 1.6) * canvasDisplayScale}px`,
+                      color: editingTextBox.color,
+                      fontSize: `${editingTextBox.fontSize * canvasDisplayScale}px`,
+                      fontFamily: editingTextBox.fontFamily,
+                      fontWeight: editingTextBox.bold ? "bold" : "normal",
+                      fontStyle: editingTextBox.italic ? "italic" : "normal",
+                      textDecoration: editingTextBox.underline ? "underline" : "none",
+                      textAlign: editingTextBox.align,
+                    }}
+                    onChange={(event) =>
+                      updateTextBox(editingTextBox.id, { text: event.target.value })
+                    }
+                    onBlur={() => setEditingTextBoxId(null)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") setEditingTextBoxId(null);
+                    }}
+                    onPointerDown={(event) => event.stopPropagation()}
+                  />
+                )}
               </div>
               </div>
             </div>
