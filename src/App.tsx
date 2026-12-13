@@ -1986,7 +1986,6 @@ async function downloadWithSettings() {
     ...formWidgets,
     ...newFormWidgets.filter((widget) => widget.page === page),
   ];
-  const editableFormWidgets = pageFormWidgets.filter((widget) => widget.type !== "signature");
   const hasPendingImageChanges = imageEdits.some((edit) => !edit.deleted);
   const hasPendingDocumentChanges =
     textBoxes.length > 0 ||
@@ -2014,6 +2013,10 @@ async function downloadWithSettings() {
     { type: "inkSignature", label: "Ink signature" },
     { type: "digitalSignature", label: "Signature field" },
   ];
+  const addTools: Array<{
+    type: "textBox" | Exclude<PlacementTool, null>;
+    label: string;
+  }> = [{ type: "textBox", label: "Text box" }, ...placementTools];
 
   if (!authReady) return <main className="center-screen">Loading Paperdesk…</main>;
   if (!user?.emailVerified) {
@@ -2079,13 +2082,100 @@ async function downloadWithSettings() {
                   {sidebarCollapsed ? "›" : "‹"}
                 </button>
               </div>
+              <div className="tool-section">
+                <h3>Add to PDF</h3>
+                <p>Choose an item, then click or drag on the PDF to place it.</p>
+                <div className="placement-tool-grid">
+                  {addTools.map((tool) => (
+                    <button
+                      key={tool.type}
+                      className={placementTool === tool.type ? "primary" : "secondary"}
+                      aria-pressed={placementTool === tool.type}
+                      onClick={() => {
+                        if (tool.type === "textBox") {
+                          addTextBox();
+                          return;
+                        }
+                        const selectedTool = tool.type;
+                        setPlacementTool((current) => current === selectedTool ? null : selectedTool);
+                        setPlacementPreview(null);
+                        placementGestureRef.current = null;
+                      }}
+                    >
+                      ＋ {tool.label}
+                    </button>
+                  ))}
+                </div>
+                {placementTool && (
+                  <button className="secondary full" onClick={() => {
+                    setPlacementTool(null);
+                    setPlacementPreview(null);
+                    placementGestureRef.current = null;
+                  }}>
+                    Cancel placement
+                  </button>
+                )}
+                <label className="editor-label">
+                  New dropdown/radio choices
+                  <input
+                    value={newFieldOptions}
+                    onChange={(event) => setNewFieldOptions(event.target.value)}
+                    placeholder="Choice 1, Choice 2"
+                  />
+                </label>
+                <label className="editor-label">
+                  Annotation text
+                  <input
+                    value={annotationText}
+                    onChange={(event) => setAnnotationText(event.target.value)}
+                  />
+                </label>
+                <label className="editor-label">
+                  Annotation colour
+                  <input
+                    type="color"
+                    value={annotationColor}
+                    onChange={(event) => setAnnotationColor(event.target.value)}
+                  />
+                </label>
+                {(newFormWidgets.length > 0 || newSignatureFields.length > 0 || pdfMarkups.length > 0) && (
+                  <div className="pending-pdf-items">
+                    {Array.from(new Set(newFormWidgets.map((widget) => widget.name))).map((name) => (
+                      <div key={name}>
+                        <span>{name}</span>
+                        <button
+                          aria-label={`Remove ${name}`}
+                          onClick={() => {
+                            setNewFormWidgets((current) => current.filter((widget) => widget.name !== name));
+                            setFormEdits((current) => current.filter((edit) => edit.name !== name));
+                          }}
+                        >×</button>
+                      </div>
+                    ))}
+                    {newSignatureFields.map((field) => (
+                      <div key={field.id}>
+                        <span>{field.name}</span>
+                        <button
+                          aria-label={`Remove ${field.name}`}
+                          onClick={() => setNewSignatureFields((current) => current.filter((item) => item.id !== field.id))}
+                        >×</button>
+                      </div>
+                    ))}
+                    {pdfMarkups.map((markup) => (
+                      <div key={markup.id}>
+                        <span>{placementTools.find((tool) => tool.type === markup.type)?.label ?? markup.type}</span>
+                        <button
+                          aria-label={`Remove ${markup.type} annotation`}
+                          onClick={() => setPdfMarkups((current) => current.filter((item) => item.id !== markup.id))}
+                        >×</button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               <div className="tool-section text-editor-tools">
                 <h3>Text editor</h3>
-                <p>Select existing text to replace or remove it, or add a new text box.</p>
-
-                <button className="primary full" onClick={addTextBox}>
-                  ＋ Add text box
-                </button>
+                <p>Select text on the PDF to replace or remove it.</p>
 
                 {selectedPdfText && (
                   <>
@@ -2116,155 +2206,6 @@ async function downloadWithSettings() {
                     </p>
                   </>
                 )}
-
-                {editableFormWidgets.length > 0 && (
-                  <div className="tool-section">
-                    <h3>Interactive PDF fields</h3>
-                    <p>Edit supported fields directly in the page preview or here.</p>
-                    {Array.from(new Map(
-                      editableFormWidgets.map((widget) => [widget.name, widget])
-                    ).values()).map((widget) => {
-                      const edit = formEdits.find((item) => item.name === widget.name);
-                      const value = edit?.value ?? widget.value;
-                      return widget.type === "dropdown" ? (
-                        <label className="editor-label" key={widget.id}>
-                          {widget.name}
-                          <select
-                            value={typeof value === "string" ? value : ""}
-                            onChange={(event) => updateFormValue(widget, event.target.value)}
-                          >
-                            {!widget.options.includes(typeof value === "string" ? value : "") && (
-                              <option value="">{typeof value === "string" ? value : ""}</option>
-                            )}
-                            {widget.options.map((option) => (
-                              <option key={option} value={option}>{option}</option>
-                            ))}
-                          </select>
-                        </label>
-                      ) : widget.type === "text" ? (
-                        <label className="editor-label" key={widget.id}>
-                          {widget.name}
-                          <input
-                            type="text"
-                            value={typeof value === "string" ? value : ""}
-                            onChange={(event) => updateFormValue(widget, event.target.value)}
-                          />
-                        </label>
-                      ) : widget.type === "radio" ? (
-                        <div key={widget.id}>
-                          <strong>{widget.name}</strong>
-                          {widget.options.map((option) => (
-                            <label className="format-controls" key={option}>
-                              <input
-                                type="radio"
-                                name={widget.name}
-                                checked={value === option}
-                                onChange={() => updateFormValue(widget, option)}
-                              />
-                              {option}
-                            </label>
-                          ))}
-                        </div>
-                      ) : (
-                        <label className="format-controls" key={widget.id}>
-                          <input
-                            type="checkbox"
-                            checked={typeof value === "boolean" ? value : false}
-                            onChange={(event) => updateFormValue(widget, event.target.checked)}
-                          />
-                          {widget.name}
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="tool-section">
-                  <h3>Fields & annotations</h3>
-                  <p>Select a tool, then click or drag on the PDF to place it.</p>
-                  <div className="placement-tool-grid">
-                    {placementTools.map((tool) => (
-                      <button
-                        key={tool.type}
-                        className={placementTool === tool.type ? "primary" : "secondary"}
-                        aria-pressed={placementTool === tool.type}
-                        onClick={() => {
-                          setPlacementTool((current) => current === tool.type ? null : tool.type);
-                          setPlacementPreview(null);
-                          placementGestureRef.current = null;
-                        }}
-                      >
-                        {tool.label}
-                      </button>
-                    ))}
-                  </div>
-                  {placementTool && (
-                    <button className="secondary full" onClick={() => {
-                      setPlacementTool(null);
-                      setPlacementPreview(null);
-                      placementGestureRef.current = null;
-                    }}>
-                      Cancel placement
-                    </button>
-                  )}
-                  <label className="editor-label">
-                    New dropdown/radio choices
-                    <input
-                      value={newFieldOptions}
-                      onChange={(event) => setNewFieldOptions(event.target.value)}
-                      placeholder="Choice 1, Choice 2"
-                    />
-                  </label>
-                  <label className="editor-label">
-                    Annotation text
-                    <input
-                      value={annotationText}
-                      onChange={(event) => setAnnotationText(event.target.value)}
-                    />
-                  </label>
-                  <label className="editor-label">
-                    Annotation colour
-                    <input
-                      type="color"
-                      value={annotationColor}
-                      onChange={(event) => setAnnotationColor(event.target.value)}
-                    />
-                  </label>
-                  {(newFormWidgets.length > 0 || newSignatureFields.length > 0 || pdfMarkups.length > 0) && (
-                    <div className="pending-pdf-items">
-                      {Array.from(new Set(newFormWidgets.map((widget) => widget.name))).map((name) => (
-                        <div key={name}>
-                          <span>{name}</span>
-                          <button
-                            aria-label={`Remove ${name}`}
-                            onClick={() => {
-                              setNewFormWidgets((current) => current.filter((widget) => widget.name !== name));
-                              setFormEdits((current) => current.filter((edit) => edit.name !== name));
-                            }}
-                          >×</button>
-                        </div>
-                      ))}
-                      {newSignatureFields.map((field) => (
-                        <div key={field.id}>
-                          <span>{field.name}</span>
-                          <button
-                            aria-label={`Remove ${field.name}`}
-                            onClick={() => setNewSignatureFields((current) => current.filter((item) => item.id !== field.id))}
-                          >×</button>
-                        </div>
-                      ))}
-                      {pdfMarkups.map((markup) => (
-                        <div key={markup.id}>
-                          <span>{placementTools.find((tool) => tool.type === markup.type)?.label ?? markup.type}</span>
-                          <button
-                            aria-label={`Remove ${markup.type} annotation`}
-                            onClick={() => setPdfMarkups((current) => current.filter((item) => item.id !== markup.id))}
-                          >×</button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
 
                 <div className="tool-section">
                   <h3>Images</h3>
