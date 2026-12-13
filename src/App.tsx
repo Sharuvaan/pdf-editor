@@ -44,9 +44,8 @@ import {
 } from "pdf-lib";
 import * as pdfjs from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { jsPDF } from "jspdf";
-import * as mammoth from "mammoth";
 import { auth, db, isFirebaseConfigured, storage } from "./firebase";
+import { createTextDocx } from "./docxExport";
 import {
   addDigitalSignatureField,
   addNativeMarkup,
@@ -715,7 +714,6 @@ function App() {
   });
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const wordInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -1058,7 +1056,6 @@ function App() {
     setShowDrafts(false);
     setNotice("");
     if (fileInputRef.current) fileInputRef.current.value = "";
-    if (wordInputRef.current) wordInputRef.current.value = "";
   }
 
   async function updatePdf(edit: (pdf: PDFDocument) => void | Promise<void>) {
@@ -1905,45 +1902,75 @@ async function downloadWithSettings() {
     }
   }
 
-  async function convertWord(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) return;
+  async function convertPdfToWord() {
+    if (!bytes) return;
     setBusy(true);
+    let loadingTask: ReturnType<typeof pdfjs.getDocument> | undefined;
     try {
-      const result = await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() });
-      if (!result.value.trim()) throw new Error("No readable text was found in that Word document.");
-      const pdf = new jsPDF();
-      const lines = pdf.splitTextToSize(result.value, 170);
-      let y = 18;
-      for (const line of lines) {
-        if (y > 280) { pdf.addPage(); y = 18; }
-        pdf.text(line, 20, y);
-        y += 7;
+      const source = hasPendingDocumentChanges
+        ? await buildEditedPdf(downloadSettings)
+        : bytes;
+      loadingTask = pdfjs.getDocument({ data: source.slice() });
+      const pdf = await loadingTask.promise;
+      const pageLines: string[][] = [];
+      let foundText = false;
+
+      for (let pageIndex = 0; pageIndex < pdf.numPages; pageIndex += 1) {
+        const page = await pdf.getPage(pageIndex + 1);
+        const content = await page.getTextContent();
+        const lines: string[] = [];
+        let line = "";
+        let previous: { x: number; y: number; width: number; height: number } | null = null;
+        const flushLine = () => {
+          const text = line.trim();
+          if (text) {
+            lines.push(text);
+            foundText = true;
+          }
+          line = "";
+        };
+
+        for (const rawItem of content.items) {
+          if (!("str" in rawItem) || !rawItem.str) continue;
+          const item = rawItem;
+          const x = item.transform[4];
+          const y = item.transform[5];
+          if (
+            previous &&
+            Math.abs(y - previous.y) > Math.max(item.height, previous.height) * 0.45
+          ) {
+            flushLine();
+          }
+          if (line && previous) {
+            const gap = x - (previous.x + previous.width);
+            if (gap > Math.max(1, item.height * 0.12) && !/\s$/.test(line) && !/^\s/.test(item.str)) {
+              line += " ";
+            }
+          }
+          line += item.str;
+          previous = { x, y, width: item.width, height: item.height };
+          if (item.hasEOL) flushLine();
+        }
+        flushLine();
+        pageLines.push(lines);
       }
-      const converted = new Uint8Array(pdf.output("arraybuffer"));
-      setBytes(converted);
-      setFileName(file.name.replace(/\.docx?$/i, ".pdf"));
-      setTextBoxes([]);
-      setSelectedTextId(null);
-      setPdfTextEdits([]);
-      setSelectedPdfTextId(null);
-      setFormEdits([]);
-      setFormWidgets([]);
-      setNewFormWidgets([]);
-      setNewSignatureFields([]);
-      setPdfMarkups([]);
-      setImageItems([]);
-      setImageEdits([]);
-      setSelectedImageId(null);
-      const parsed = await PDFDocument.load(converted);
-      setPageCount(parsed.getPageCount());
-      setPage(0);
-      setNotice("Word text converted to PDF. Complex layouts, images, and tables may not be retained.");
+      if (!foundText) {
+        throw new Error("No selectable text was found. Scanned pages require OCR and cannot be converted here.");
+      }
+
+      const blob = createTextDocx(pageLines);
+      const url = URL.createObjectURL(blob);
+      const link = window.document.createElement("a");
+      link.href = url;
+      link.download = `${fileName.replace(/\.pdf$/i, "") || "paperdesk-export"}.docx`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice("Word document exported. Text and page breaks are included; original layout, images, and form controls may not be preserved.");
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not convert this Word document.");
+      setNotice(error instanceof Error ? error.message : "Could not export this PDF to Word.");
     } finally {
+      if (loadingTask) await loadingTask.destroy();
       setBusy(false);
-      event.target.value = "";
     }
   }
 
@@ -2025,11 +2052,10 @@ async function downloadWithSettings() {
           <div><p className="eyebrow">DOCUMENT STUDIO</p><h1>{showDrafts ? "Your drafts" : fileName || "Make it a paperless day."}</h1><p className="subtle">{showDrafts ? "Pick up right where you left off." : bytes ? `${pageCount} ${pageCount === 1 ? "page" : "pages"} · Changes stay in your browser until you save.` : "Everything you need to shape a document, all in one friendly space."}</p></div>
           {!showDrafts && <div className="actions">
             {bytes && <button className="danger" disabled={busy} onClick={discardCurrentDocument}>Discard & return home</button>}
-            <button className="secondary" onClick={() => wordInputRef.current?.click()}>⇧ Convert Word</button>
+            {bytes && <button className="secondary" disabled={busy} onClick={() => void convertPdfToWord()}>⇧ Export to Word</button>}
             <button className="primary" onClick={() => fileInputRef.current?.click()}>＋ Open a PDF</button>
           </div>}
           <input ref={fileInputRef} hidden type="file" accept="application/pdf,.pdf" onChange={(e) => void acceptPdf(e.target.files?.[0])} />
-          <input ref={wordInputRef} hidden type="file" accept=".docx" onChange={(e) => void convertWord(e)} />
           <input ref={imageInputRef} hidden type="file" accept="image/png,image/jpeg" onChange={(e) => void addOrReplaceImage(e)} />
         </section>
         {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice("")}>×</button></div>}
@@ -2680,14 +2706,13 @@ async function downloadWithSettings() {
                     </Layer>
                   </Stage>
                 )}
-              </div>
-              <div
-                className={`pdf-form-overlay${placementTool ? " is-placing" : ""}`}
-                aria-label="Interactive PDF fields"
-                onPointerDown={startPlacement}
-                onPointerMove={movePlacement}
-                onPointerUp={finishPlacement}
-              >
+                <div
+                  className={`pdf-form-overlay${placementTool ? " is-placing" : ""}`}
+                  aria-label="Interactive PDF fields"
+                  onPointerDown={startPlacement}
+                  onPointerMove={movePlacement}
+                  onPointerUp={finishPlacement}
+                >
                 {pageFormWidgets.map((widget) => {
                   const edit = formEdits.find((item) => item.name === widget.name);
                   const value = edit?.value ?? widget.value;
@@ -2771,12 +2796,13 @@ async function downloadWithSettings() {
                     }}
                   />
                 )}
+                </div>
               </div>
               </div>
             </div>
           </section>
         ) : (
-          <section className="welcome-panel"><div className="welcome-copy"><span className="illustration">▤</span><h2>Your documents, thoughtfully organized.</h2><p>Open a PDF to add text, rearrange or remove pages, extract a page, and save your work as a draft.</p><div className="button-row"><button className="primary" onClick={() => fileInputRef.current?.click()}>Choose a PDF</button><button className="secondary" onClick={() => wordInputRef.current?.click()}>Convert a Word file</button></div></div><div className="feature-list"><div><span>✎</span><strong>Make it yours</strong><small>Add text to any page and download the result.</small></div><div><span>▦</span><strong>Stay organized</strong><small>Reorder, extract, add, or remove pages.</small></div><div><span>♡</span><strong>Pick up later</strong><small>Save drafts securely to your account.</small></div></div></section>
+          <p className="home-prompt">Open a PDF to start editing or export its text to Word.</p>
         )}
         {downloadDialogOpen && bytes && (
           <div className="dialog-backdrop">
