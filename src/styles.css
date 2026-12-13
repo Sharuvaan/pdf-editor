@@ -118,6 +118,7 @@ footer{text-align:center;color:#99a1ad;font-size:11px;padding:30px 0 10px}
 .pdf-form-overlay{position:absolute;inset:0;z-index:4;pointer-events:none}
 .pdf-form-control{position:absolute;display:block;margin:0;padding:1px 4px;min-width:0;width:auto;height:auto;border:1px solid #315ee888;border-radius:3px;background:#ffffffdc;color:#263247;font-size:clamp(8px,1vw,12px);line-height:1.2;pointer-events:auto}
 .pdf-form-control:focus{z-index:1}
+.pdf-form-control.is-selected{outline:2px solid #315ee8;outline-offset:1px;z-index:2}
 .pdf-form-control-choice{padding:0;accent-color:#315ee8;background:#ffffffd9}
 .pdf-form-control-radio{border-radius:50%}
 .pdf-signature-control{display:flex;align-items:center;justify-content:center;border:1px dashed #315ee8;color:#315ee8;background:#ffffffa8;font-size:10px}
@@ -130,6 +131,7 @@ footer{text-align:center;color:#99a1ad;font-size:11px;padding:30px 0 10px}
 .pending-pdf-items>div{display:flex;justify-content:space-between;align-items:center;padding:5px 8px;border-radius:6px;background:#f3f6fc;font-size:10px}
 .pending-pdf-items button{border:0;background:transparent;color:#738097;font-size:16px}
 .pending-pdf-items .pending-field-edit{padding:3px 7px;border:1px solid #e1e5eb;border-radius:5px;background:#fff;font-size:10px}
+.selected-form-field-tools{margin-top:12px}
 .dropdown-options-editor{margin-top:12px;padding:10px;border:1px solid #e5eaf2;border-radius:8px;background:#f8faff}
 .dropdown-options-editor .editor-hint{margin-bottom:0}
 

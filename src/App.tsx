@@ -116,6 +116,11 @@ type PdfFormEdit = {
   value: string | boolean;
 };
 
+type PdfFormOptionsEdit = {
+  name: string;
+  options: string[];
+};
+
 type PendingPdfFormWidget = Omit<PdfFormWidget, "type"> & {
   type: Exclude<PdfFormWidget["type"], "signature">;
   viewportTransform: Transform;
@@ -195,6 +200,8 @@ type EditorSnapshot = {
   textBoxes: TextBox[];
   pdfTextEdits: PdfTextEdit[];
   formEdits: PdfFormEdit[];
+  formOptionsEdits: PdfFormOptionsEdit[];
+  removedFormFieldNames: string[];
   newFormWidgets: PendingPdfFormWidget[];
   newSignatureFields: PendingSignatureField[];
   pdfMarkups: PdfMarkup[];
@@ -695,8 +702,10 @@ function App() {
   const [pdfTextEdits, setPdfTextEdits] = useState<PdfTextEdit[]>([]);
   const [formWidgets, setFormWidgets] = useState<PdfFormWidget[]>([]);
   const [formEdits, setFormEdits] = useState<PdfFormEdit[]>([]);
+  const [formOptionsEdits, setFormOptionsEdits] = useState<PdfFormOptionsEdit[]>([]);
+  const [removedFormFieldNames, setRemovedFormFieldNames] = useState<string[]>([]);
+  const [selectedFormFieldName, setSelectedFormFieldName] = useState<string | null>(null);
   const [newFormWidgets, setNewFormWidgets] = useState<PendingPdfFormWidget[]>([]);
-  const [selectedDropdownName, setSelectedDropdownName] = useState<string | null>(null);
   const [dropdownOptionsDraft, setDropdownOptionsDraft] = useState("");
   const [newSignatureFields, setNewSignatureFields] = useState<PendingSignatureField[]>([]);
   const [pdfMarkups, setPdfMarkups] = useState<PdfMarkup[]>([]);
@@ -753,6 +762,8 @@ function App() {
     setTextBoxes(snapshot.textBoxes);
     setPdfTextEdits(snapshot.pdfTextEdits);
     setFormEdits(snapshot.formEdits);
+    setFormOptionsEdits(snapshot.formOptionsEdits);
+    setRemovedFormFieldNames(snapshot.removedFormFieldNames);
     setNewFormWidgets(snapshot.newFormWidgets);
     setNewSignatureFields(snapshot.newSignatureFields);
     setPdfMarkups(snapshot.pdfMarkups);
@@ -777,6 +788,8 @@ function App() {
       textBoxes,
       pdfTextEdits,
       formEdits,
+      formOptionsEdits,
+      removedFormFieldNames,
       newFormWidgets,
       newSignatureFields,
       pdfMarkups,
@@ -791,6 +804,8 @@ function App() {
       previous.textBoxes !== current.textBoxes ||
       previous.pdfTextEdits !== current.pdfTextEdits ||
       previous.formEdits !== current.formEdits ||
+      previous.formOptionsEdits !== current.formOptionsEdits ||
+      previous.removedFormFieldNames !== current.removedFormFieldNames ||
       previous.newFormWidgets !== current.newFormWidgets ||
       previous.newSignatureFields !== current.newSignatureFields ||
       previous.pdfMarkups !== current.pdfMarkups ||
@@ -807,6 +822,8 @@ function App() {
     textBoxes,
     pdfTextEdits,
     formEdits,
+    formOptionsEdits,
+    removedFormFieldNames,
     newFormWidgets,
     newSignatureFields,
     pdfMarkups,
@@ -1097,9 +1114,11 @@ function App() {
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
       setFormEdits([]);
+      setFormOptionsEdits([]);
+      setRemovedFormFieldNames([]);
       setFormWidgets([]);
       setNewFormWidgets([]);
-      setSelectedDropdownName(null);
+      setSelectedFormFieldName(null);
       setDropdownOptionsDraft("");
       setNewSignatureFields([]);
       setPdfMarkups([]);
@@ -1128,10 +1147,12 @@ function App() {
     setPdfTextItems([]);
     setSelectedPdfTextId(null);
     setPdfTextEdits([]);
+    setFormOptionsEdits([]);
+    setRemovedFormFieldNames([]);
     setFormWidgets([]);
     setFormEdits([]);
     setNewFormWidgets([]);
-    setSelectedDropdownName(null);
+    setSelectedFormFieldName(null);
     setDropdownOptionsDraft("");
     setNewSignatureFields([]);
     setPdfMarkups([]);
@@ -1279,6 +1300,7 @@ function updatePdfTextEdit(next: PdfTextEdit) {
 
 function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
   if (widget.type === "signature") return;
+  selectPdfFormField(widget);
   const type = widget.type;
   setFormEdits((current) => {
     const existing = current.some((edit) => edit.name === widget.name);
@@ -1287,6 +1309,35 @@ function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
       ? current.map((edit) => edit.name === widget.name ? next : edit)
       : [...current, next];
   });
+}
+
+function selectPdfFormField(widget: PdfFormWidget | PendingPdfFormWidget) {
+  setSelectedFormFieldName(widget.name);
+  setSelectedTextId(null);
+  setSelectedPdfTextId(null);
+  setSelectedImageId(null);
+  setSelectedMarkupId(null);
+  if (widget.type === "dropdown") {
+    const editedOptions = formOptionsEdits.find((edit) => edit.name === widget.name);
+    setDropdownOptionsDraft((editedOptions?.options ?? widget.options).join(", "));
+  }
+}
+
+function removeSelectedFormField() {
+  if (!selectedFormFieldName) return;
+  const name = selectedFormFieldName;
+  const isPendingField = newFormWidgets.some((widget) => widget.name === name);
+  if (isPendingField) {
+    setNewFormWidgets((current) => current.filter((widget) => widget.name !== name));
+  } else {
+    setRemovedFormFieldNames((current) =>
+      current.includes(name) ? current : [...current, name]
+    );
+  }
+  setFormEdits((current) => current.filter((edit) => edit.name !== name));
+  setFormOptionsEdits((current) => current.filter((edit) => edit.name !== name));
+  setSelectedFormFieldName(null);
+  setDropdownOptionsDraft("");
 }
 
 function saveDropdownOptions(name: string) {
@@ -1298,23 +1349,36 @@ function saveDropdownOptions(name: string) {
     return;
   }
 
-  setNewFormWidgets((current) =>
-    current.map((widget) =>
-      widget.name === name && widget.type === "dropdown"
-        ? { ...widget, options }
-        : widget
-    )
+  const pendingDropdown = newFormWidgets.some(
+    (widget) => widget.name === name && widget.type === "dropdown"
   );
-  setFormEdits((current) =>
-    current.map((edit) =>
-      edit.name === name &&
-      edit.type === "dropdown" &&
-      typeof edit.value === "string" &&
-      !options.includes(edit.value)
-        ? { ...edit, value: "" }
-        : edit
-    )
-  );
+  if (pendingDropdown) {
+    setNewFormWidgets((current) =>
+      current.map((widget) =>
+        widget.name === name && widget.type === "dropdown"
+          ? { ...widget, options }
+          : widget
+      )
+    );
+  } else {
+    setFormOptionsEdits((current) => {
+      const next = { name, options };
+      return current.some((edit) => edit.name === name)
+        ? current.map((edit) => edit.name === name ? next : edit)
+        : [...current, next];
+    });
+  }
+  const widget = newFormWidgets.find((item) => item.name === name)
+    ?? formWidgets.find((item) => item.name === name);
+  const currentValue = formEdits.find((edit) => edit.name === name)?.value ?? widget?.value;
+  if (typeof currentValue === "string" && currentValue && !options.includes(currentValue)) {
+    setFormEdits((current) => {
+      const cleared: PdfFormEdit = { name, type: "dropdown", value: "" };
+      return current.some((edit) => edit.name === name)
+        ? current.map((edit) => edit.name === name ? cleared : edit)
+        : [...current, cleared];
+    });
+  }
   setNotice("");
 }
 
@@ -1417,7 +1481,7 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
         },
       ]);
       if (type === "dropdown") {
-        setSelectedDropdownName(name);
+        setSelectedFormFieldName(name);
         setDropdownOptionsDraft(options.join(", "));
       }
     }
@@ -1686,6 +1750,11 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
     }
 
     const form = pdf.getForm();
+    for (const name of removedFormFieldNames) {
+      const field = form.getFields().find((item) => item.getName() === name);
+      if (field) form.removeField(field);
+    }
+
     const radioGroups = new Map<string, PendingPdfFormWidget[]>();
     for (const widget of newFormWidgets) {
       if (widget.type === "radio") {
@@ -1793,6 +1862,19 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
       );
     }
 
+    for (const edit of formOptionsEdits) {
+      if (removedFormFieldNames.includes(edit.name)) continue;
+      const field = form.getField(edit.name);
+      if (!(field instanceof PDFDropdown)) {
+        throw new Error(`Unsupported dropdown field "${edit.name}".`);
+      }
+      field.setOptions(edit.options);
+      if (field.getSelected().some((value) => !edit.options.includes(value))) {
+        field.clear();
+      }
+      field.updateAppearances(fonts.regular);
+    }
+
     if (formEdits.length > 0) {
       for (const edit of formEdits) {
         const field = form.getField(edit.name);
@@ -1886,8 +1968,10 @@ function clearPendingDocumentEdits() {
   setPdfTextEdits([]);
   setSelectedPdfTextId(null);
   setFormEdits([]);
+  setFormOptionsEdits([]);
+  setRemovedFormFieldNames([]);
   setNewFormWidgets([]);
-  setSelectedDropdownName(null);
+  setSelectedFormFieldName(null);
   setDropdownOptionsDraft("");
   setNewSignatureFields([]);
   setPdfMarkups([]);
@@ -1977,9 +2061,11 @@ async function downloadWithSettings() {
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
       setFormEdits([]);
+      setFormOptionsEdits([]);
+      setRemovedFormFieldNames([]);
       setFormWidgets([]);
       setNewFormWidgets([]);
-      setSelectedDropdownName(null);
+      setSelectedFormFieldName(null);
       setDropdownOptionsDraft("");
       setNewSignatureFields([]);
       setPdfMarkups([]);
@@ -2137,17 +2223,22 @@ async function downloadWithSettings() {
     (markup) => markup.id === selectedMarkupId && markup.page === page
   );
   const pageFormWidgets = [
-    ...formWidgets,
+    ...formWidgets.filter((widget) => !removedFormFieldNames.includes(widget.name)),
     ...newFormWidgets.filter((widget) => widget.page === page),
   ];
-  const selectedNewDropdown = newFormWidgets.find(
-    (widget) => widget.name === selectedDropdownName && widget.type === "dropdown"
+  const selectedFormField = pageFormWidgets.find(
+    (widget) => widget.name === selectedFormFieldName
+  );
+  const selectedFormDropdown = [...formWidgets, ...newFormWidgets].find(
+    (widget) => widget.name === selectedFormFieldName && widget.type === "dropdown"
   );
   const hasPendingImageChanges = imageEdits.some((edit) => !edit.deleted);
   const hasPendingDocumentChanges =
     textBoxes.length > 0 ||
     pdfTextEdits.length > 0 ||
     formEdits.length > 0 ||
+    formOptionsEdits.length > 0 ||
+    removedFormFieldNames.length > 0 ||
     imageEdits.length > 0 ||
     newFormWidgets.length > 0 ||
     newSignatureFields.length > 0 ||
@@ -2326,10 +2417,7 @@ async function downloadWithSettings() {
                             <button
                               className="pending-field-edit"
                               aria-label={`Edit choices for ${name}`}
-                              onClick={() => {
-                                setSelectedDropdownName(name);
-                                setDropdownOptionsDraft(field.options.join(", "));
-                              }}
+                              onClick={() => selectPdfFormField(field)}
                             >
                               Options
                             </button>
@@ -2339,8 +2427,9 @@ async function downloadWithSettings() {
                             onClick={() => {
                               setNewFormWidgets((current) => current.filter((widget) => widget.name !== name));
                               setFormEdits((current) => current.filter((edit) => edit.name !== name));
-                              if (selectedDropdownName === name) {
-                                setSelectedDropdownName(null);
+                              setFormOptionsEdits((current) => current.filter((edit) => edit.name !== name));
+                              if (selectedFormFieldName === name) {
+                                setSelectedFormFieldName(null);
                                 setDropdownOptionsDraft("");
                               }
                             }}
@@ -2368,10 +2457,18 @@ async function downloadWithSettings() {
                     ))}
                   </div>
                 )}
-                {selectedNewDropdown && (
+                {selectedFormField && (
+                  <div className="selected-form-field-tools">
+                    <p className="editor-hint">Selected field: {selectedFormField.name}</p>
+                    <button className="danger full" onClick={removeSelectedFormField}>
+                      Remove selected field
+                    </button>
+                  </div>
+                )}
+                {selectedFormDropdown && (
                   <div className="dropdown-options-editor">
                     <label className="editor-label">
-                      Choices for {selectedNewDropdown.name}
+                      Choices for {selectedFormDropdown.name}
                       <input
                         value={dropdownOptionsDraft}
                         onChange={(event) => setDropdownOptionsDraft(event.target.value)}
@@ -2383,7 +2480,7 @@ async function downloadWithSettings() {
                     </p>
                     <button
                       className="secondary full"
-                      onClick={() => saveDropdownOptions(selectedNewDropdown.name)}
+                      onClick={() => saveDropdownOptions(selectedFormDropdown.name)}
                     >
                       Apply dropdown choices
                     </button>
@@ -2923,6 +3020,12 @@ async function downloadWithSettings() {
                 {pageFormWidgets.map((widget) => {
                   const edit = formEdits.find((item) => item.name === widget.name);
                   const value = edit?.value ?? widget.value;
+                  const dropdownOptions = formOptionsEdits.find(
+                    (item) => item.name === widget.name
+                  )?.options ?? widget.options;
+                  const selectedClass = selectedFormFieldName === widget.name
+                    ? " is-selected"
+                    : "";
                   const position = {
                     left: `${(widget.x / canvasSize.width) * 100}%`,
                     top: `${(widget.y / canvasSize.height) * 100}%`,
@@ -2933,10 +3036,19 @@ async function downloadWithSettings() {
                     return (
                       <div
                         key={widget.id}
-                        className="pdf-form-control pdf-signature-control"
+                        className={`pdf-form-control pdf-signature-control${selectedClass}`}
                         aria-label={widget.name}
                         title={`${widget.name}: sign using another PDF app`}
                         style={position}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => selectPdfFormField(widget)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            selectPdfFormField(widget);
+                          }
+                        }}
                       >
                         Signature
                       </div>
@@ -2946,15 +3058,16 @@ async function downloadWithSettings() {
                     return (
                       <select
                         key={widget.id}
-                        className="pdf-form-control"
+                        className={`pdf-form-control${selectedClass}`}
                         aria-label={widget.name}
                         title={widget.name}
                         style={position}
                         value={typeof value === "string" ? value : ""}
+                        onFocus={() => selectPdfFormField(widget)}
                         onChange={(event) => updateFormValue(widget, event.target.value)}
                       >
                         {!value && <option value="">Select…</option>}
-                        {widget.options.map((option) => (
+                        {dropdownOptions.map((option) => (
                           <option key={option} value={option}>{option}</option>
                         ))}
                       </select>
@@ -2964,11 +3077,12 @@ async function downloadWithSettings() {
                     return (
                       <input
                         key={widget.id}
-                        className="pdf-form-control"
+                        className={`pdf-form-control${selectedClass}`}
                         aria-label={widget.name}
                         title={widget.name}
                         style={position}
                         value={typeof value === "string" ? value : ""}
+                        onFocus={() => selectPdfFormField(widget)}
                         onChange={(event) => updateFormValue(widget, event.target.value)}
                       />
                     );
@@ -2976,12 +3090,13 @@ async function downloadWithSettings() {
                   return (
                     <input
                       key={widget.id}
-                      className={`pdf-form-control pdf-form-control-choice${widget.type === "radio" ? " pdf-form-control-radio" : ""}`}
+                      className={`pdf-form-control pdf-form-control-choice${widget.type === "radio" ? " pdf-form-control-radio" : ""}${selectedClass}`}
                       type={widget.type === "checkbox" ? "checkbox" : "radio"}
                       aria-label={widget.type === "radio" ? `${widget.name}: ${widget.option}` : widget.name}
                       title={widget.type === "radio" ? `${widget.name}: ${widget.option}` : widget.name}
                       name={widget.name}
                       style={position}
+                      onFocus={() => selectPdfFormField(widget)}
                       checked={widget.type === "checkbox"
                         ? value === true
                         : value === widget.option}
