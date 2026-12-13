@@ -125,8 +125,15 @@ footer{text-align:center;color:#99a1ad;font-size:11px;padding:30px 0 10px}
 .pdf-form-overlay.is-placing{pointer-events:auto;cursor:crosshair}
 .pdf-form-overlay.is-placing .pdf-form-control{pointer-events:none}
 .placement-hint{position:absolute;border:1px dashed #315ee8;background:#315ee822;pointer-events:none}
+.placement-tool-group+.placement-tool-group{margin-top:12px}
+.placement-tool-group h4{margin:0 0 6px;font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#738097}
 .placement-tool-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 .placement-tool-grid button{padding:7px 5px;font-size:10px;white-space:normal}
+.pdf-inline-choice-editor{position:absolute;z-index:8;display:grid;gap:7px;width:min(260px,calc(100% - 16px));padding:10px;border:1px solid #dfe6f1;border-radius:8px;background:#fff;box-shadow:0 6px 20px #24324926;color:#263247;pointer-events:auto}
+.pdf-inline-choice-heading{display:flex;align-items:center;justify-content:space-between;font-size:11px}
+.pdf-inline-choice-heading button{border:0;background:transparent;color:#738097;font-size:18px;line-height:1}
+.pdf-inline-choice-editor input{width:100%;min-width:0;padding:7px;border:1px solid #dfe6f1;border-radius:5px;font-size:11px}
+.pdf-inline-choice-editor>.secondary{padding:6px 8px;font-size:10px}
 .pending-pdf-items{display:grid;gap:4px;margin-top:12px}
 .pending-pdf-items>div{display:flex;justify-content:space-between;align-items:center;padding:5px 8px;border-radius:6px;background:#f3f6fc;font-size:10px}
 .pending-pdf-items button{border:0;background:transparent;color:#738097;font-size:16px}

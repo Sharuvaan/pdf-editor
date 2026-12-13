@@ -712,7 +712,6 @@ function App() {
   const [selectedMarkupId, setSelectedMarkupId] = useState<string | null>(null);
   const [placementTool, setPlacementTool] = useState<PlacementTool>(null);
   const [annotationColor, setAnnotationColor] = useState("#315ee8");
-  const [annotationText, setAnnotationText] = useState("Note");
   const [newFieldOptions, setNewFieldOptions] = useState("Option 1, Option 2, Option 3");
   const [placementPreview, setPlacementPreview] = useState<{
     type: PlacementTool;
@@ -1439,7 +1438,7 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
       return;
     }
     if (type === "radio" && options.length < 2) {
-      setNotice("Enter at least two comma-separated choices for the new radio group.");
+      setNotice("Enter at least two comma-separated choices for the radio button field.");
       return;
     }
     const name = `Paperdesk_${type}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -1518,7 +1517,7 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
     width,
     height,
     color: annotationColor,
-    text: annotationText,
+    text: "Note",
     points: gesture.points,
     viewportTransform: pageViewportTransform,
   }]);
@@ -1900,7 +1899,7 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
           field.updateAppearances(fonts.regular);
         } else if (edit.type === "radio" && field instanceof PDFRadioGroup) {
           if (typeof edit.value !== "string") {
-            throw new Error(`Invalid value for radio group "${edit.name}".`);
+            throw new Error(`Invalid value for radio button field "${edit.name}".`);
           }
           if (edit.value) field.select(edit.value);
           else field.clear();
@@ -2232,6 +2231,25 @@ async function downloadWithSettings() {
   const selectedFormDropdown = [...formWidgets, ...newFormWidgets].find(
     (widget) => widget.name === selectedFormFieldName && widget.type === "dropdown"
   );
+  const selectedFormDropdownOnPage = pageFormWidgets.find(
+    (widget) => widget.name === selectedFormFieldName && widget.type === "dropdown"
+  );
+  const dropdownEditorPosition = selectedFormDropdownOnPage && canvasSize.width > 0
+    ? (() => {
+        const widget = selectedFormDropdownOnPage;
+        const editorWidth = Math.min(260, Math.max(0, canvasSize.width - 16));
+        const placeRight = widget.x + widget.width + editorWidth + 16 <= canvasSize.width;
+        const left = placeRight
+          ? widget.x + widget.width + 8
+          : Math.max(8, widget.x - 8);
+        const top = Math.max(8, Math.min(widget.y, canvasSize.height - 160));
+        return {
+          left: `${(left / canvasSize.width) * 100}%`,
+          top: `${(top / canvasSize.height) * 100}%`,
+          transform: placeRight ? "none" : "translateX(-100%)",
+        };
+      })()
+    : undefined;
   const hasPendingImageChanges = imageEdits.some((edit) => !edit.deleted);
   const hasPendingDocumentChanges =
     textBoxes.length > 0 ||
@@ -2247,7 +2265,7 @@ async function downloadWithSettings() {
     { type: "dropdown", label: "Dropdown" },
     { type: "text", label: "Text field" },
     { type: "checkbox", label: "Checkbox" },
-    { type: "radio", label: "Radio group" },
+    { type: "radio", label: "Radio button" },
     { type: "freeText", label: "Free text" },
     { type: "stickyNote", label: "Sticky note" },
     { type: "highlight", label: "Highlight" },
@@ -2265,6 +2283,30 @@ async function downloadWithSettings() {
     type: "textBox" | Exclude<PlacementTool, null>;
     label: string;
   }> = [{ type: "textBox", label: "Text box" }, ...placementTools];
+  const toolGroups: Array<{ label: string; tools: typeof addTools }> = [
+    {
+      label: "Form fields",
+      tools: addTools.filter((tool) =>
+        ["textBox", "dropdown", "text", "checkbox", "radio", "digitalSignature"].includes(tool.type)
+      ),
+    },
+    {
+      label: "Text & markup",
+      tools: addTools.filter((tool) =>
+        ["freeText", "stickyNote", "highlight", "underline", "strikeout", "stamp"].includes(tool.type)
+      ),
+    },
+    {
+      label: "Shapes",
+      tools: addTools.filter((tool) =>
+        ["rectangle", "ellipse", "line", "arrow"].includes(tool.type)
+      ),
+    },
+    {
+      label: "Signatures",
+      tools: addTools.filter((tool) => tool.type === "inkSignature"),
+    },
+  ];
 
   if (!authReady) return <main className="center-screen">Loading Paperdesk…</main>;
   if (!user?.emailVerified) {
@@ -2348,27 +2390,32 @@ async function downloadWithSettings() {
               <div className="tool-section">
                 <h3>Add to PDF</h3>
                 <p>Click or drag to add items. Select a placed annotation to remove it.</p>
-                <div className="placement-tool-grid">
-                  {addTools.map((tool) => (
-                    <button
-                      key={tool.type}
-                      className={placementTool === tool.type ? "primary" : "secondary"}
-                      aria-pressed={placementTool === tool.type}
-                      onClick={() => {
-                        if (tool.type === "textBox") {
-                          addTextBox();
-                          return;
-                        }
-                        const selectedTool = tool.type;
-                        setPlacementTool((current) => current === selectedTool ? null : selectedTool);
-                        setPlacementPreview(null);
-                        placementGestureRef.current = null;
-                      }}
-                    >
-                      ＋ {tool.label}
-                    </button>
-                  ))}
-                </div>
+                {toolGroups.map((group) => (
+                  <div className="placement-tool-group" key={group.label}>
+                    <h4>{group.label}</h4>
+                    <div className="placement-tool-grid">
+                      {group.tools.map((tool) => (
+                        <button
+                          key={tool.type}
+                          className={placementTool === tool.type ? "primary" : "secondary"}
+                          aria-pressed={placementTool === tool.type}
+                          onClick={() => {
+                            if (tool.type === "textBox") {
+                              addTextBox();
+                              return;
+                            }
+                            const selectedTool = tool.type;
+                            setPlacementTool((current) => current === selectedTool ? null : selectedTool);
+                            setPlacementPreview(null);
+                            placementGestureRef.current = null;
+                          }}
+                        >
+                          ＋ {tool.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
                 {selectedPdfMarkup && (
                   <button className="danger full" onClick={removeSelectedMarkup}>
                     Remove selected annotation
@@ -2383,21 +2430,16 @@ async function downloadWithSettings() {
                     Cancel placement
                   </button>
                 )}
-                <label className="editor-label">
-                  New dropdown/radio choices
-                  <input
-                    value={newFieldOptions}
-                    onChange={(event) => setNewFieldOptions(event.target.value)}
-                    placeholder="Choice 1, Choice 2"
-                  />
-                </label>
-                <label className="editor-label">
-                  Annotation text
-                  <input
-                    value={annotationText}
-                    onChange={(event) => setAnnotationText(event.target.value)}
-                  />
-                </label>
+                {(placementTool === "dropdown" || placementTool === "radio") && (
+                  <label className="editor-label">
+                    New field choices
+                    <input
+                      value={newFieldOptions}
+                      onChange={(event) => setNewFieldOptions(event.target.value)}
+                      placeholder="Choice 1, Choice 2"
+                    />
+                  </label>
+                )}
                 <label className="editor-label">
                   Annotation colour
                   <input
@@ -3107,6 +3149,37 @@ async function downloadWithSettings() {
                     />
                   );
                 })}
+                {selectedFormDropdownOnPage && (
+                  <div
+                    className="pdf-inline-choice-editor"
+                    aria-label={`Edit choices for ${selectedFormDropdownOnPage.name}`}
+                    style={dropdownEditorPosition}
+                    onPointerDown={(event) => event.stopPropagation()}
+                  >
+                    <div className="pdf-inline-choice-heading">
+                      <strong>Dropdown choices</strong>
+                      <button
+                        type="button"
+                        aria-label="Close dropdown choice editor"
+                        onClick={() => setSelectedFormFieldName(null)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <input
+                      aria-label={`Choices for ${selectedFormDropdownOnPage.name}`}
+                      value={dropdownOptionsDraft}
+                      onChange={(event) => setDropdownOptionsDraft(event.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => saveDropdownOptions(selectedFormDropdownOnPage.name)}
+                    >
+                      Apply choices
+                    </button>
+                  </div>
+                )}
                 {placementPreview && (
                   <div
                     className="placement-hint"
