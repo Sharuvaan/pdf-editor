@@ -20,6 +20,7 @@ h1{font-size:28px;margin-bottom:8px}
 .auth-card form{margin-top:28px}
 label{display:block;font-weight:600;margin-bottom:16px}
 input,textarea{display:block;width:100%;margin-top:8px;padding:12px 13px;border:1px solid #e0e4eb;border-radius:9px;outline:none;background:white;color:#263247}
+input[hidden]{display:none!important}
 input:focus,textarea:focus{border-color:#6382ed;box-shadow:0 0 0 3px #315ee815}
 .primary,.secondary,.danger{border-radius:8px;padding:10px 14px;font-weight:600;transition:.15s ease;border:1px solid transparent;white-space:nowrap}
 .primary{background:#315ee8;color:#fff}.primary:hover{background:#264ecc}
@@ -38,6 +39,8 @@ input:focus,textarea:focus{border-color:#6382ed;box-shadow:0 0 0 3px #315ee815}
 .account{display:flex;align-items:center;gap:18px}.account-email{color:#707b8e;font-size:12px}
 .workspace{max-width:1200px;margin:0 auto;padding:38px 28px 20px}
 .welcome{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:25px;gap:20px}
+.welcome-title-line{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 12px}
+.welcome-title-line .eyebrow,.welcome-title-line h1{margin:0}
 .welcome .eyebrow{margin-top:0}.welcome h1{font-size:26px}.actions,.button-row{display:flex;align-items:center;gap:9px}
 .notice{display:flex;align-items:center;justify-content:space-between;background:#edf3ff;color:#385399;padding:11px 14px;border-radius:9px;margin:0 0 17px}
 .notice button{border:0;background:transparent;color:inherit;font-size:20px}

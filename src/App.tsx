@@ -2123,7 +2123,13 @@ async function downloadWithSettings() {
       </header>
       <main className={bytes ? "workspace workspace-editor" : "workspace"}>
         <section className="welcome">
-          <div><p className="eyebrow">DOCUMENT STUDIO</p><h1>{showDrafts ? "Your drafts" : fileName || "Make it a paperless day."}</h1><p className="subtle">{showDrafts ? "Pick up right where you left off." : bytes ? `${pageCount} ${pageCount === 1 ? "page" : "pages"} · Changes stay in your browser until you save.` : "Everything you need to shape a document, all in one friendly space."}</p></div>
+          <div className="welcome-copy">
+            <div className="welcome-title-line">
+              <p className="eyebrow">DOCUMENT STUDIO</p>
+              <h1>{showDrafts ? "Your drafts" : fileName || "Make it a paperless day."}</h1>
+            </div>
+            <p className="subtle">{showDrafts ? "Pick up right where you left off." : bytes ? `${pageCount} ${pageCount === 1 ? "page" : "pages"} · Changes stay in your browser until you save.` : "Everything you need to shape a document, all in one friendly space."}</p>
+          </div>
           {!showDrafts && <div className="actions">
             {bytes && <button className="danger" disabled={busy} onClick={discardCurrentDocument}>Discard & return home</button>}
             {bytes && <button className="secondary" disabled={busy} onClick={() => void convertPdfToWord()}>⇧ Export to Word</button>}
