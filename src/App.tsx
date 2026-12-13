@@ -683,8 +683,11 @@ function App() {
   const [formWidgets, setFormWidgets] = useState<PdfFormWidget[]>([]);
   const [formEdits, setFormEdits] = useState<PdfFormEdit[]>([]);
   const [newFormWidgets, setNewFormWidgets] = useState<PendingPdfFormWidget[]>([]);
+  const [selectedDropdownName, setSelectedDropdownName] = useState<string | null>(null);
+  const [dropdownOptionsDraft, setDropdownOptionsDraft] = useState("");
   const [newSignatureFields, setNewSignatureFields] = useState<PendingSignatureField[]>([]);
   const [pdfMarkups, setPdfMarkups] = useState<PdfMarkup[]>([]);
+  const [selectedMarkupId, setSelectedMarkupId] = useState<string | null>(null);
   const [placementTool, setPlacementTool] = useState<PlacementTool>(null);
   const [annotationColor, setAnnotationColor] = useState("#315ee8");
   const [annotationText, setAnnotationText] = useState("Note");
@@ -1012,8 +1015,11 @@ function App() {
       setFormEdits([]);
       setFormWidgets([]);
       setNewFormWidgets([]);
+      setSelectedDropdownName(null);
+      setDropdownOptionsDraft("");
       setNewSignatureFields([]);
       setPdfMarkups([]);
+      setSelectedMarkupId(null);
       setPlacementTool(null);
       setPlacementPreview(null);
       setImageItems([]);
@@ -1040,8 +1046,11 @@ function App() {
     setFormWidgets([]);
     setFormEdits([]);
     setNewFormWidgets([]);
+    setSelectedDropdownName(null);
+    setDropdownOptionsDraft("");
     setNewSignatureFields([]);
     setPdfMarkups([]);
+    setSelectedMarkupId(null);
     setPlacementTool(null);
     setPlacementPreview(null);
     setImageItems([]);
@@ -1099,6 +1108,7 @@ function App() {
   setSelectedTextId(id);
   setSelectedImageId(null);
   setSelectedPdfTextId(null);
+  setSelectedMarkupId(null);
 }
 
 function updateTextBox(id: string, changes: Partial<TextBox>) {
@@ -1123,6 +1133,20 @@ function selectPdfText(item: PdfTextItem) {
   setSelectedPdfTextId(item.id);
   setSelectedTextId(null);
   setSelectedImageId(null);
+  setSelectedMarkupId(null);
+}
+
+function selectPdfMarkup(id: string) {
+  setSelectedMarkupId(id);
+  setSelectedPdfTextId(null);
+  setSelectedTextId(null);
+  setSelectedImageId(null);
+}
+
+function removeSelectedMarkup() {
+  if (!selectedMarkupId) return;
+  setPdfMarkups((current) => current.filter((markup) => markup.id !== selectedMarkupId));
+  setSelectedMarkupId(null);
 }
 
 function updateSelectedPdfText(replacement: string) {
@@ -1178,6 +1202,35 @@ function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
       ? current.map((edit) => edit.name === widget.name ? next : edit)
       : [...current, next];
   });
+}
+
+function saveDropdownOptions(name: string) {
+  const options = Array.from(new Set(
+    dropdownOptionsDraft.split(",").map((option) => option.trim()).filter(Boolean)
+  ));
+  if (options.length < 2) {
+    setNotice("A dropdown needs at least two distinct options.");
+    return;
+  }
+
+  setNewFormWidgets((current) =>
+    current.map((widget) =>
+      widget.name === name && widget.type === "dropdown"
+        ? { ...widget, options }
+        : widget
+    )
+  );
+  setFormEdits((current) =>
+    current.map((edit) =>
+      edit.name === name &&
+      edit.type === "dropdown" &&
+      typeof edit.value === "string" &&
+      !options.includes(edit.value)
+        ? { ...edit, value: "" }
+        : edit
+    )
+  );
+  setNotice("");
 }
 
 function getPlacementPoint(event: PointerEvent<HTMLDivElement>) {
@@ -1278,6 +1331,10 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
           viewportTransform: pageViewportTransform,
         },
       ]);
+      if (type === "dropdown") {
+        setSelectedDropdownName(name);
+        setDropdownOptionsDraft(options.join(", "));
+      }
     }
     setPlacementTool(null);
     setNotice("");
@@ -1316,6 +1373,7 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
     points: gesture.points,
     viewportTransform: pageViewportTransform,
   }]);
+  selectPdfMarkup(id);
   setPlacementTool(null);
 }
 
@@ -1373,6 +1431,7 @@ function selectImage(item: PdfImageItem) {
   setSelectedImageId(item.id);
   setSelectedTextId(null);
   setSelectedPdfTextId(null);
+  setSelectedMarkupId(null);
 }
 
 function updateImageGeometry(item: PdfImageEdit) {
@@ -1743,8 +1802,11 @@ function clearPendingDocumentEdits() {
   setSelectedPdfTextId(null);
   setFormEdits([]);
   setNewFormWidgets([]);
+  setSelectedDropdownName(null);
+  setDropdownOptionsDraft("");
   setNewSignatureFields([]);
   setPdfMarkups([]);
+  setSelectedMarkupId(null);
   setPlacementTool(null);
   setPlacementPreview(null);
   setImageEdits([]);
@@ -1831,8 +1893,11 @@ async function downloadWithSettings() {
       setFormEdits([]);
       setFormWidgets([]);
       setNewFormWidgets([]);
+      setSelectedDropdownName(null);
+      setDropdownOptionsDraft("");
       setNewSignatureFields([]);
       setPdfMarkups([]);
+      setSelectedMarkupId(null);
       setImageItems([]);
       setImageEdits([]);
       setSelectedImageId(null);
@@ -1982,10 +2047,16 @@ async function downloadWithSettings() {
   );
   const selectedImageEdit = imageEdits.find((edit) => edit.id === selectedImageId);
   const selectedImage = imageItems.find((item) => item.id === selectedImageId);
+  const selectedPdfMarkup = pdfMarkups.find(
+    (markup) => markup.id === selectedMarkupId && markup.page === page
+  );
   const pageFormWidgets = [
     ...formWidgets,
     ...newFormWidgets.filter((widget) => widget.page === page),
   ];
+  const selectedNewDropdown = newFormWidgets.find(
+    (widget) => widget.name === selectedDropdownName && widget.type === "dropdown"
+  );
   const hasPendingImageChanges = imageEdits.some((edit) => !edit.deleted);
   const hasPendingDocumentChanges =
     textBoxes.length > 0 ||
@@ -2084,7 +2155,7 @@ async function downloadWithSettings() {
               </div>
               <div className="tool-section">
                 <h3>Add to PDF</h3>
-                <p>Choose an item, then click or drag on the PDF to place it.</p>
+                <p>Click or drag to add items. Select a placed annotation to remove it.</p>
                 <div className="placement-tool-grid">
                   {addTools.map((tool) => (
                     <button
@@ -2106,6 +2177,11 @@ async function downloadWithSettings() {
                     </button>
                   ))}
                 </div>
+                {selectedPdfMarkup && (
+                  <button className="danger full" onClick={removeSelectedMarkup}>
+                    Remove selected annotation
+                  </button>
+                )}
                 {placementTool && (
                   <button className="secondary full" onClick={() => {
                     setPlacementTool(null);
@@ -2140,18 +2216,37 @@ async function downloadWithSettings() {
                 </label>
                 {(newFormWidgets.length > 0 || newSignatureFields.length > 0 || pdfMarkups.length > 0) && (
                   <div className="pending-pdf-items">
-                    {Array.from(new Set(newFormWidgets.map((widget) => widget.name))).map((name) => (
-                      <div key={name}>
-                        <span>{name}</span>
-                        <button
-                          aria-label={`Remove ${name}`}
-                          onClick={() => {
-                            setNewFormWidgets((current) => current.filter((widget) => widget.name !== name));
-                            setFormEdits((current) => current.filter((edit) => edit.name !== name));
-                          }}
-                        >×</button>
-                      </div>
-                    ))}
+                    {Array.from(new Set(newFormWidgets.map((widget) => widget.name))).map((name) => {
+                      const field = newFormWidgets.find((widget) => widget.name === name);
+                      return (
+                        <div key={name}>
+                          <span>{name}</span>
+                          {field?.type === "dropdown" && (
+                            <button
+                              className="pending-field-edit"
+                              aria-label={`Edit choices for ${name}`}
+                              onClick={() => {
+                                setSelectedDropdownName(name);
+                                setDropdownOptionsDraft(field.options.join(", "));
+                              }}
+                            >
+                              Options
+                            </button>
+                          )}
+                          <button
+                            aria-label={`Remove ${name}`}
+                            onClick={() => {
+                              setNewFormWidgets((current) => current.filter((widget) => widget.name !== name));
+                              setFormEdits((current) => current.filter((edit) => edit.name !== name));
+                              if (selectedDropdownName === name) {
+                                setSelectedDropdownName(null);
+                                setDropdownOptionsDraft("");
+                              }
+                            }}
+                          >×</button>
+                        </div>
+                      );
+                    })}
                     {newSignatureFields.map((field) => (
                       <div key={field.id}>
                         <span>{field.name}</span>
@@ -2170,6 +2265,27 @@ async function downloadWithSettings() {
                         >×</button>
                       </div>
                     ))}
+                  </div>
+                )}
+                {selectedNewDropdown && (
+                  <div className="dropdown-options-editor">
+                    <label className="editor-label">
+                      Choices for {selectedNewDropdown.name}
+                      <input
+                        value={dropdownOptionsDraft}
+                        onChange={(event) => setDropdownOptionsDraft(event.target.value)}
+                        aria-describedby="dropdown-options-help"
+                      />
+                    </label>
+                    <p id="dropdown-options-help" className="editor-hint">
+                      Separate choices with commas. Add at least two distinct choices.
+                    </p>
+                    <button
+                      className="secondary full"
+                      onClick={() => saveDropdownOptions(selectedNewDropdown.name)}
+                    >
+                      Apply dropdown choices
+                    </button>
                   </div>
                 )}
               </div>
@@ -2389,6 +2505,7 @@ async function downloadWithSettings() {
                         setSelectedTextId(null);
                         setSelectedPdfTextId(null);
                         setSelectedImageId(null);
+                        setSelectedMarkupId(null);
                       }
                     }}
                     onTouchStart={(e) => {
@@ -2396,6 +2513,7 @@ async function downloadWithSettings() {
                         setSelectedTextId(null);
                         setSelectedPdfTextId(null);
                         setSelectedImageId(null);
+                        setSelectedMarkupId(null);
                       }
                     }}
                   >
@@ -2494,6 +2612,7 @@ async function downloadWithSettings() {
                             setSelectedTextId(item.id);
                             setSelectedPdfTextId(null);
                             setSelectedImageId(null);
+                            setSelectedMarkupId(null);
                           }}
                           onChange={(next) =>
                             setTextBoxes((current) =>
@@ -2619,6 +2738,39 @@ async function downloadWithSettings() {
                               padding={4}
                               listening={false}
                             />
+                          </Fragment>
+                        );
+                      })}
+                      {pdfMarkups.filter((item) => item.page === page).map((markup) => {
+                        const selected = selectedMarkupId === markup.id;
+                        const padding = 10;
+                        const hitWidth = Math.max(24, markup.width);
+                        const hitHeight = Math.max(24, markup.height);
+                        const hitX = markup.x - (hitWidth - markup.width) / 2;
+                        const hitY = markup.y - (hitHeight - markup.height) / 2;
+                        return (
+                          <Fragment key={`markup-hit-${markup.id}`}>
+                            <Rect
+                              x={hitX}
+                              y={hitY}
+                              width={hitWidth}
+                              height={hitHeight}
+                              fill="rgba(0, 0, 0, 0.001)"
+                              onClick={() => selectPdfMarkup(markup.id)}
+                              onTap={() => selectPdfMarkup(markup.id)}
+                            />
+                            {selected && (
+                              <Rect
+                                x={markup.x - padding}
+                                y={markup.y - padding}
+                                width={markup.width + padding * 2}
+                                height={markup.height + padding * 2}
+                                stroke="#315ee8"
+                                dash={[5, 3]}
+                                strokeWidth={1.5}
+                                listening={false}
+                              />
+                            )}
                           </Fragment>
                         );
                       })}

@@ -125,6 +125,9 @@ footer{text-align:center;color:#99a1ad;font-size:11px;padding:30px 0 10px}
 .pending-pdf-items{display:grid;gap:4px;margin-top:12px}
 .pending-pdf-items>div{display:flex;justify-content:space-between;align-items:center;padding:5px 8px;border-radius:6px;background:#f3f6fc;font-size:10px}
 .pending-pdf-items button{border:0;background:transparent;color:#738097;font-size:16px}
+.pending-pdf-items .pending-field-edit{padding:3px 7px;border:1px solid #e1e5eb;border-radius:5px;background:#fff;font-size:10px}
+.dropdown-options-editor{margin-top:12px;padding:10px;border:1px solid #e5eaf2;border-radius:8px;background:#f8faff}
+.dropdown-options-editor .editor-hint{margin-bottom:0}
 
 .text-editor-tools {
   overflow: visible;
