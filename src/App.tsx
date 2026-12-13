@@ -189,6 +189,18 @@ type ImageExportSettings = {
   jpegQuality: number;
 };
 
+type EditorSnapshot = {
+  bytes: Uint8Array | null;
+  pageCount: number;
+  textBoxes: TextBox[];
+  pdfTextEdits: PdfTextEdit[];
+  formEdits: PdfFormEdit[];
+  newFormWidgets: PendingPdfFormWidget[];
+  newSignatureFields: PendingSignatureField[];
+  pdfMarkups: PdfMarkup[];
+  imageEdits: PdfImageEdit[];
+};
+
 function multiplyTransforms(left: number[], right: number[]): Transform {
   return [
     left[0] * right[0] + left[2] * right[1],
@@ -674,6 +686,7 @@ function App() {
   const [fileName, setFileName] = useState("");
   const [page, setPage] = useState(0);
   const [pageCount, setPageCount] = useState(0);
+  const [detectTextEnabled, setDetectTextEnabled] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [textBoxes, setTextBoxes] = useState<TextBox[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
@@ -718,6 +731,33 @@ function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const undoStackRef = useRef<EditorSnapshot[]>([]);
+  const editorSnapshotRef = useRef<EditorSnapshot | null>(null);
+  const skipUndoTrackingRef = useRef(false);
+  const [undoHistoryLength, setUndoHistoryLength] = useState(0);
+
+  function resetUndoHistory() {
+    undoStackRef.current = [];
+    skipUndoTrackingRef.current = true;
+    setUndoHistoryLength(0);
+  }
+
+  function undoLastChange() {
+    const snapshot = undoStackRef.current.pop();
+    if (!snapshot) return;
+
+    skipUndoTrackingRef.current = true;
+    setUndoHistoryLength(undoStackRef.current.length);
+    setBytes(snapshot.bytes);
+    setPageCount(snapshot.pageCount);
+    setTextBoxes(snapshot.textBoxes);
+    setPdfTextEdits(snapshot.pdfTextEdits);
+    setFormEdits(snapshot.formEdits);
+    setNewFormWidgets(snapshot.newFormWidgets);
+    setNewSignatureFields(snapshot.newSignatureFields);
+    setPdfMarkups(snapshot.pdfMarkups);
+    setImageEdits(snapshot.imageEdits);
+  }
 
   useEffect(() => {
     if (!auth) {
@@ -729,6 +769,49 @@ function App() {
       setAuthReady(true);
     });
   }, []);
+
+  useEffect(() => {
+    const current: EditorSnapshot = {
+      bytes,
+      pageCount,
+      textBoxes,
+      pdfTextEdits,
+      formEdits,
+      newFormWidgets,
+      newSignatureFields,
+      pdfMarkups,
+      imageEdits,
+    };
+    const previous = editorSnapshotRef.current;
+    if (skipUndoTrackingRef.current) {
+      skipUndoTrackingRef.current = false;
+    } else if (previous && (
+      previous.bytes !== current.bytes ||
+      previous.pageCount !== current.pageCount ||
+      previous.textBoxes !== current.textBoxes ||
+      previous.pdfTextEdits !== current.pdfTextEdits ||
+      previous.formEdits !== current.formEdits ||
+      previous.newFormWidgets !== current.newFormWidgets ||
+      previous.newSignatureFields !== current.newSignatureFields ||
+      previous.pdfMarkups !== current.pdfMarkups ||
+      previous.imageEdits !== current.imageEdits
+    )) {
+      undoStackRef.current.push(previous);
+      if (undoStackRef.current.length > 50) undoStackRef.current.shift();
+      setUndoHistoryLength(undoStackRef.current.length);
+    }
+    editorSnapshotRef.current = current;
+  }, [
+    bytes,
+    pageCount,
+    textBoxes,
+    pdfTextEdits,
+    formEdits,
+    newFormWidgets,
+    newSignatureFields,
+    pdfMarkups,
+    imageEdits,
+  ]);
 
   useEffect(() => {
     if (!bytes || !canvasRef.current) return;
@@ -745,12 +828,12 @@ function App() {
       const viewport = pdfPage.getViewport({ scale });
       const pixelRatio = Math.min(window.devicePixelRatio || 1, 3);
       const [textContent, operatorList, editablePdf] = await Promise.all([
-        pdfPage.getTextContent(),
+        detectTextEnabled ? pdfPage.getTextContent() : Promise.resolve(null),
         pdfPage.getOperatorList(),
         PDFDocument.load(bytes!),
       ]);
 
-      const extractedText: PdfTextItem[] = textContent.items.flatMap(
+      const extractedText: PdfTextItem[] = textContent ? textContent.items.flatMap(
         (rawItem, index) => {
           // Ignore non-text PDF content and empty text.
           if (!("str" in rawItem) || !rawItem.str.trim()) {
@@ -801,7 +884,7 @@ function App() {
             baseline: transform[5],
           }];
         }
-      );
+      ) : [];
 
       if (cancelled) return;
 
@@ -954,7 +1037,7 @@ function App() {
       cancelled = true;
       cancelRender?.();
     };
-  }, [bytes, page]);
+  }, [bytes, page, detectTextEnabled]);
 
   useEffect(() => {
     if (user?.emailVerified) void loadDrafts();
@@ -1004,6 +1087,7 @@ function App() {
     }
     try {
       const loaded = await PDFDocument.load(await file.arrayBuffer());
+      resetUndoHistory();
       setBytes(new Uint8Array(await loaded.save({ updateFieldAppearances: false })));
       setFileName(file.name);
       setPageCount(loaded.getPageCount());
@@ -1034,6 +1118,7 @@ function App() {
 
   function discardCurrentDocument() {
     if (!window.confirm("Discard this document and all unsaved edits?")) return;
+    resetUndoHistory();
     setBytes(null);
     setFileName("");
     setPage(0);
@@ -1882,6 +1967,7 @@ async function downloadWithSettings() {
       const storagePath = snapshot.data()?.storagePath as string | undefined;
       if (!storagePath) throw new Error("Draft file reference is missing.");
       const loaded = await PDFDocument.load(await getBytes(ref(storage, storagePath)));
+      resetUndoHistory();
       setBytes(new Uint8Array(await loaded.save({ updateFieldAppearances: false })));
       setFileName(draft.name);
       setPageCount(loaded.getPageCount());
@@ -2151,6 +2237,15 @@ async function downloadWithSettings() {
                 <span>EDIT TOOLS</span>
                 <span className="pill">{pageCount} pages</span>
                 <button
+                  className="secondary undo-button"
+                  aria-label="Undo last document change"
+                  title="Undo last document change"
+                  disabled={undoHistoryLength === 0 || busy}
+                  onClick={undoLastChange}
+                >
+                  ↶ Undo
+                </button>
+                <button
                   className="icon-button sidebar-toggle"
                   aria-label={sidebarCollapsed ? "Expand editing sidebar" : "Collapse editing sidebar"}
                   title={sidebarCollapsed ? "Expand editing sidebar" : "Collapse editing sidebar"}
@@ -2298,6 +2393,19 @@ async function downloadWithSettings() {
               <div className="tool-section text-editor-tools">
                 <h3>Text editor</h3>
                 <p>Select text on the PDF to replace or remove it.</p>
+                <label className="format-controls detect-text-control">
+                  <input
+                    type="checkbox"
+                    checked={detectTextEnabled}
+                    onChange={(event) => setDetectTextEnabled(event.target.checked)}
+                  />
+                  Detect existing PDF text
+                </label>
+                {!detectTextEnabled && (
+                  <p className="editor-hint">
+                    Text detection is off; interactive form fields remain available on the PDF.
+                  </p>
+                )}
 
                 {selectedPdfText && (
                   <>
