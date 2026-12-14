@@ -137,6 +137,10 @@ footer{text-align:center;color:#99a1ad;font-size:11px;padding:30px 0 10px}
 .pdf-inline-choice-heading button{border:0;background:transparent;color:#738097;font-size:18px;line-height:1}
 .pdf-inline-choice-editor input{width:100%;min-width:0;padding:7px;border:1px solid #dfe6f1;border-radius:5px;font-size:11px}
 .pdf-inline-choice-editor>.secondary{padding:6px 8px;font-size:10px}
+.signature-dialog{width:min(100%,440px)}
+.signature-dialog-backdrop{z-index:40}
+.signature-dialog .signature-method-button{margin-top:8px}
+.signature-written-preview{display:grid;min-height:70px;place-items:center;margin:10px 0;padding:12px;border:1px dashed #dfe6f1;border-radius:8px;background:#f8faff;color:#315ee8;font-family:cursive;font-size:30px;font-style:italic;overflow-wrap:anywhere}
 .pending-pdf-items{display:grid;gap:4px;margin-top:12px}
 .pending-pdf-items>div{display:flex;justify-content:space-between;align-items:center;padding:5px 8px;border-radius:6px;background:#f3f6fc;font-size:10px}
 .pending-pdf-items button{border:0;background:transparent;color:#738097;font-size:16px}

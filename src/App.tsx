@@ -816,6 +816,8 @@ function App() {
   const [newFormWidgets, setNewFormWidgets] = useState<PendingPdfFormWidget[]>([]);
   const [dropdownOptionsDraft, setDropdownOptionsDraft] = useState("");
   const [newSignatureFields, setNewSignatureFields] = useState<PendingSignatureField[]>([]);
+  const [signatureDialogOpen, setSignatureDialogOpen] = useState(false);
+  const [writtenSignatureText, setWrittenSignatureText] = useState("");
   const [pdfMarkups, setPdfMarkups] = useState<PdfMarkup[]>([]);
   const [selectedMarkupId, setSelectedMarkupId] = useState<string | null>(null);
   const [placementTool, setPlacementTool] = useState<PlacementTool>(null);
@@ -959,38 +961,49 @@ function App() {
 
       const extractedText: PdfTextItem[] = textContent ? textContent.items.flatMap(
         (rawItem, index) => {
-          // Ignore non-text PDF content and empty text.
           if (!("str" in rawItem) || !rawItem.str.trim()) {
             return [];
           }
 
           const item = rawItem;
           const transform = item.transform;
-
-          // First version: skip rotated text to avoid inaccurate selection boxes.
-          if (
-            Math.abs(transform[1]) > 0.001 ||
-            Math.abs(transform[2]) > 0.001
-          ) {
-            return [];
-          }
-
           const style = textContent.styles[item.fontName];
+          const textDirectionLength = Math.hypot(transform[0], transform[1]);
+          const fontHeight = item.height || textDirectionLength;
+          if (fontHeight <= 0 || textDirectionLength <= 0) return [];
 
-          const ascent = (style?.ascent ?? 0.8) * item.height;
-          const descent = Math.abs(style?.descent ?? -0.2) * item.height;
-
-          const rectangle = viewport.convertToViewportRectangle([
-            transform[4],
-            transform[5] - descent,
-            transform[4] + item.width,
-            transform[5] + ascent,
+          const directionX = transform[0] / textDirectionLength;
+          const directionY = transform[1] / textDirectionLength;
+          const verticalLength = Math.hypot(transform[2], transform[3]);
+          const verticalX = verticalLength > 0
+            ? transform[2] / verticalLength
+            : -directionY;
+          const verticalY = verticalLength > 0
+            ? transform[3] / verticalLength
+            : directionX;
+          const ascent = (style?.ascent ?? 0.8) * fontHeight;
+          const descent = (style?.descent ?? -0.2) * fontHeight;
+          const corners = [
+            [transform[4] + verticalX * descent, transform[5] + verticalY * descent],
+            [
+              transform[4] + directionX * item.width + verticalX * descent,
+              transform[5] + directionY * item.width + verticalY * descent,
+            ],
+            [transform[4] + verticalX * ascent, transform[5] + verticalY * ascent],
+            [
+              transform[4] + directionX * item.width + verticalX * ascent,
+              transform[5] + directionY * item.width + verticalY * ascent,
+            ],
+          ].map(([pdfX, pdfY]) => [
+            viewport.transform[0] * pdfX + viewport.transform[2] * pdfY + viewport.transform[4],
+            viewport.transform[1] * pdfX + viewport.transform[3] * pdfY + viewport.transform[5],
           ]);
-
-          const x = Math.min(rectangle[0], rectangle[2]);
-          const y = Math.min(rectangle[1], rectangle[3]);
-          const width = Math.abs(rectangle[2] - rectangle[0]);
-          const height = Math.abs(rectangle[3] - rectangle[1]);
+          const xs = corners.map(([cornerX]) => cornerX);
+          const ys = corners.map(([, cornerY]) => cornerY);
+          const x = Math.min(...xs);
+          const y = Math.min(...ys);
+          const width = Math.max(...xs) - x;
+          const height = Math.max(...ys) - y;
 
           if (width < 2 || height < 2) {
             return [];
@@ -1003,7 +1016,7 @@ function App() {
             y,
             width,
             height,
-            fontSize: item.height,
+            fontSize: fontHeight,
             scale: viewport.scale,
             baseline: transform[5],
           }];
@@ -1648,7 +1661,7 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
     width,
     height,
     color: annotationColor,
-    text: "Note",
+    text: type === "freeText" ? writtenSignatureText.trim() : "Note",
     points: gesture.points,
     viewportTransform: pageViewportTransform,
   }]);
@@ -1806,6 +1819,7 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
       italic: await pdf.embedFont(StandardFonts.HelveticaOblique),
       boldItalic: await pdf.embedFont(StandardFonts.HelveticaBoldOblique),
     };
+    const writtenSignatureFont = await pdf.embedFont(StandardFonts.TimesRomanItalic);
     const textBoxStandardFonts: Record<TextBoxFontFamily, {
       regular: StandardFonts;
       bold: StandardFonts;
@@ -1996,6 +2010,26 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
         { x: markup.x, y: markup.y, width: markup.width, height: markup.height },
         markup.viewportTransform
       );
+      if (markup.type === "freeText") {
+        const fontSize = Math.min(32, rect.height * 0.72);
+        const fittedFontSize = Math.min(
+          fontSize,
+          (rect.width - 6) / writtenSignatureFont.widthOfTextAtSize(markup.text, fontSize) * fontSize
+        );
+        const hex = markup.color.replace("#", "");
+        pdf.getPage(markup.page).drawText(markup.text, {
+          x: rect.x + 3,
+          y: rect.y + (rect.height - fittedFontSize) / 2,
+          size: fittedFontSize,
+          font: writtenSignatureFont,
+          color: rgb(
+            parseInt(hex.slice(0, 2), 16) / 255,
+            parseInt(hex.slice(2, 4), 16) / 255,
+            parseInt(hex.slice(4, 6), 16) / 255
+          ),
+        });
+        continue;
+      }
       const points: number[] = [];
       for (let index = 0; index < markup.points.length; index += 2) {
         points.push(
@@ -2451,12 +2485,17 @@ async function downloadWithSettings() {
     { type: "arrow", label: "Arrow" },
     { type: "stamp", label: "Draft stamp" },
     { type: "inkSignature", label: "Ink signature" },
+    { type: "freeText", label: "Written signature" },
     { type: "digitalSignature", label: "Signature field" },
   ];
   const addTools: Array<{
-    type: "textBox" | Exclude<PlacementTool, null>;
+    type: "textBox" | "signature" | Exclude<PlacementTool, null>;
     label: string;
-  }> = [{ type: "textBox", label: "Text box" }, ...placementTools];
+  }> = [
+    { type: "textBox", label: "Text box" },
+    ...placementTools.filter((tool) => tool.type !== "inkSignature" && tool.type !== "freeText"),
+    { type: "signature", label: "Signature" },
+  ];
   const toolGroups: Array<{ label: string; tools: typeof addTools }> = [
     {
       label: "Form fields",
@@ -2478,7 +2517,7 @@ async function downloadWithSettings() {
     },
     {
       label: "Signatures",
-      tools: addTools.filter((tool) => tool.type === "inkSignature"),
+      tools: addTools.filter((tool) => tool.type === "signature"),
     },
   ];
 
@@ -2571,9 +2610,14 @@ async function downloadWithSettings() {
                       {group.tools.map((tool) => (
                         <button
                           key={tool.type}
-                          className={placementTool === tool.type ? "primary" : "secondary"}
-                          aria-pressed={placementTool === tool.type}
+                          className={tool.type !== "signature" && placementTool === tool.type ? "primary" : "secondary"}
+                          aria-pressed={tool.type !== "signature" && placementTool === tool.type}
                           onClick={() => {
+                            if (tool.type === "signature") {
+                              setSignatureDialogOpen(true);
+                              setWrittenSignatureText("");
+                              return;
+                            }
                             if (tool.type === "textBox") {
                               addTextBox();
                               return;
@@ -3176,8 +3220,9 @@ async function downloadWithSettings() {
                               width={markup.width}
                               height={markup.height}
                               text={markup.type === "stamp" ? "DRAFT" : markup.text}
-                              fontSize={markup.type === "stamp" ? 18 : 13}
-                              fontStyle={markup.type === "stamp" ? "bold" : "normal"}
+                              fontSize={markup.type === "stamp" ? 18 : markup.type === "freeText" ? fitCanvasText(markup.text, Math.min(32, markup.height * 0.72), markup.width - 8) : 13}
+                              fontStyle={markup.type === "stamp" ? "bold" : markup.type === "freeText" ? "italic" : "normal"}
+                              fontFamily={markup.type === "freeText" ? "cursive" : undefined}
                               fill={markup.color}
                               padding={4}
                               listening={false}
@@ -3437,6 +3482,60 @@ async function downloadWithSettings() {
           </section>
         ) : (
           <p className="home-prompt">Open a PDF to start editing or export its text to Word.</p>
+        )}
+        {signatureDialogOpen && bytes && (
+          <div className="dialog-backdrop signature-dialog-backdrop">
+            <section className="download-dialog signature-dialog" role="dialog" aria-modal="true" aria-labelledby="signature-dialog-title">
+              <div className="dialog-heading">
+                <div>
+                  <p className="eyebrow">ADD A SIGNATURE</p>
+                  <h2 id="signature-dialog-title">Choose a signature method</h2>
+                </div>
+                <button className="icon-button" aria-label="Close signature options" onClick={() => setSignatureDialogOpen(false)}>×</button>
+              </div>
+              <button
+                className="secondary full signature-method-button"
+                onClick={() => {
+                  setSignatureDialogOpen(false);
+                  setPlacementTool("inkSignature");
+                  setPlacementPreview(null);
+                  placementGestureRef.current = null;
+                }}
+              >
+                Draw an ink signature
+              </button>
+              <label className="editor-label">
+                Or type your signature
+                <input
+                  autoFocus
+                  value={writtenSignatureText}
+                  onChange={(event) => setWrittenSignatureText(event.target.value)}
+                  placeholder="Type your name"
+                  maxLength={100}
+                />
+              </label>
+              <div className="signature-written-preview" aria-live="polite">
+                {writtenSignatureText.trim() || "Your signature"}
+              </div>
+              <button
+                className="primary full"
+                disabled={!writtenSignatureText.trim()}
+                onClick={() => {
+                  setSignatureDialogOpen(false);
+                  setPlacementTool("freeText");
+                  setPlacementPreview(null);
+                  placementGestureRef.current = null;
+                  setNotice("Click on the PDF page to place your written signature.");
+                }}
+              >
+                Use written signature
+              </button>
+              <p className="editor-hint">
+                Ink signatures can be drawn on the page with a live preview. Written signatures are
+                added as styled text.
+              </p>
+            </section>
+          </div>
         )}
         {downloadDialogOpen && bytes && (
           <div className="dialog-backdrop">
