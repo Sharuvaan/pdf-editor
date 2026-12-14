@@ -46,10 +46,7 @@ import * as pdfjs from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { auth, db, isFirebaseConfigured, storage } from "./firebase";
 import { createTextDocx } from "./docxExport";
-import {
-  addDigitalSignatureField,
-  addNativeMarkup,
-} from "./pdfAnnotations";
+import { addNativeMarkup } from "./pdfAnnotations";
 import type { NativeMarkupType } from "./pdfAnnotations";
 
 pdfjs.GlobalWorkerOptions.workerSrc = pdfWorker;
@@ -129,17 +126,6 @@ type PendingPdfFormWidget = Omit<PdfFormWidget, "type"> & {
   viewportTransform: Transform;
 };
 
-type PendingSignatureField = {
-  id: string;
-  name: string;
-  page: number;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  viewportTransform: Transform;
-};
-
 type PdfMarkup = {
   id: string;
   page: number;
@@ -151,12 +137,12 @@ type PdfMarkup = {
   color: string;
   text: string;
   points: number[];
+  strokes?: number[][];
   viewportTransform: Transform;
 };
 
 type PlacementTool =
   | Exclude<PdfFormWidget["type"], "signature">
-  | "digitalSignature"
   | NativeMarkupType
   | null;
 
@@ -192,6 +178,39 @@ type EditablePdfText = PdfTextEdit & { changed: boolean };
 
 type Transform = [number, number, number, number, number, number];
 
+const SIGNATURE_PAD_SIZE = { width: 600, height: 200 };
+const SIGNATURE_PLACEMENT_SIZE = { width: 180, height: 60 };
+
+function fitSignatureStrokes(strokes: number[][]) {
+  if (strokes.length === 0) return [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const stroke of strokes) {
+    for (let index = 0; index < stroke.length; index += 2) {
+      minX = Math.min(minX, stroke[index]);
+      maxX = Math.max(maxX, stroke[index]);
+      minY = Math.min(minY, stroke[index + 1]);
+      maxY = Math.max(maxY, stroke[index + 1]);
+    }
+  }
+  const scale = Math.min(
+    (SIGNATURE_PLACEMENT_SIZE.width - 12) / Math.max(1, maxX - minX),
+    (SIGNATURE_PLACEMENT_SIZE.height - 12) / Math.max(1, maxY - minY)
+  );
+  const drawnWidth = (maxX - minX) * scale;
+  const drawnHeight = (maxY - minY) * scale;
+  const offsetX = (SIGNATURE_PLACEMENT_SIZE.width - drawnWidth) / 2;
+  const offsetY = (SIGNATURE_PLACEMENT_SIZE.height - drawnHeight) / 2;
+  return strokes.map((stroke) =>
+    stroke.map((coordinate, index) =>
+      (coordinate - (index % 2 === 0 ? minX : minY)) * scale +
+      (index % 2 === 0 ? offsetX : offsetY)
+    )
+  );
+}
+
 type ImageExportSettings = {
   dpi: number;
   jpegQuality: number;
@@ -206,7 +225,6 @@ type EditorSnapshot = {
   formOptionsEdits: PdfFormOptionsEdit[];
   removedFormFieldNames: string[];
   newFormWidgets: PendingPdfFormWidget[];
-  newSignatureFields: PendingSignatureField[];
   pdfMarkups: PdfMarkup[];
   imageEdits: PdfImageEdit[];
 };
@@ -701,8 +719,10 @@ function EditableInkSignature({
 }) {
   const groupRef = useRef<Konva.Group>(null);
   const transformerRef = useRef<Konva.Transformer>(null);
-  const localPoints = markup.points.map((coordinate, index) =>
-    coordinate - (index % 2 === 0 ? markup.x : markup.y)
+  const localStrokes = (markup.strokes ?? [markup.points]).map((stroke) =>
+    stroke.map((coordinate, index) =>
+      coordinate - (index % 2 === 0 ? markup.x : markup.y)
+    )
   );
   const boundsWidth = Math.max(12, markup.width);
   const boundsHeight = Math.max(12, markup.height);
@@ -735,6 +755,11 @@ function EditableInkSignature({
             points: markup.points.map((coordinate, index) =>
               coordinate + (index % 2 === 0 ? deltaX : deltaY)
             ),
+            strokes: markup.strokes?.map((stroke) =>
+              stroke.map((coordinate, index) =>
+                coordinate + (index % 2 === 0 ? deltaX : deltaY)
+              )
+            ),
           });
         }}
         onTransformEnd={() => {
@@ -752,9 +777,16 @@ function EditableInkSignature({
             y,
             width: Math.max(4, markup.width * scaleX),
             height: Math.max(4, markup.height * scaleY),
-            points: localPoints.map((coordinate, index) =>
-              (coordinate * (index % 2 === 0 ? scaleX : scaleY)) +
-              (index % 2 === 0 ? x : y)
+            points: markup.points.map((coordinate, index) => {
+              const local = coordinate - (index % 2 === 0 ? markup.x : markup.y);
+              return (local * (index % 2 === 0 ? scaleX : scaleY)) +
+                (index % 2 === 0 ? x : y);
+            }),
+            strokes: localStrokes.map((stroke) =>
+              stroke.map((coordinate, index) =>
+                (coordinate * (index % 2 === 0 ? scaleX : scaleY)) +
+                (index % 2 === 0 ? x : y)
+              )
             ),
           });
         }}
@@ -764,13 +796,16 @@ function EditableInkSignature({
           height={boundsHeight}
           fill="rgba(49, 94, 232, 0.001)"
         />
-        <KonvaLine
-          points={localPoints}
-          stroke={markup.color}
-          strokeWidth={3}
-          lineCap="round"
-          lineJoin="round"
-        />
+        {localStrokes.map((stroke, index) => (
+          <KonvaLine
+            key={index}
+            points={stroke}
+            stroke={markup.color}
+            strokeWidth={3}
+            lineCap="round"
+            lineJoin="round"
+          />
+        ))}
       </Group>
       {selected && (
         <Transformer
@@ -815,9 +850,13 @@ function App() {
   const [selectedFormFieldName, setSelectedFormFieldName] = useState<string | null>(null);
   const [newFormWidgets, setNewFormWidgets] = useState<PendingPdfFormWidget[]>([]);
   const [dropdownOptionsDraft, setDropdownOptionsDraft] = useState("");
-  const [newSignatureFields, setNewSignatureFields] = useState<PendingSignatureField[]>([]);
   const [signatureDialogOpen, setSignatureDialogOpen] = useState(false);
+  const [signatureDrawingOpen, setSignatureDrawingOpen] = useState(false);
   const [writtenSignatureText, setWrittenSignatureText] = useState("");
+  const [inkSignatureStrokes, setInkSignatureStrokes] = useState<number[][]>([]);
+  const [activeInkStroke, setActiveInkStroke] = useState<number[] | null>(null);
+  const [pendingInkStrokes, setPendingInkStrokes] = useState<number[][]>([]);
+  const activeInkStrokeRef = useRef<number[] | null>(null);
   const [pdfMarkups, setPdfMarkups] = useState<PdfMarkup[]>([]);
   const [selectedMarkupId, setSelectedMarkupId] = useState<string | null>(null);
   const [placementTool, setPlacementTool] = useState<PlacementTool>(null);
@@ -874,7 +913,6 @@ function App() {
     setFormOptionsEdits(snapshot.formOptionsEdits);
     setRemovedFormFieldNames(snapshot.removedFormFieldNames);
     setNewFormWidgets(snapshot.newFormWidgets);
-    setNewSignatureFields(snapshot.newSignatureFields);
     setPdfMarkups(snapshot.pdfMarkups);
     setImageEdits(snapshot.imageEdits);
   }
@@ -900,7 +938,6 @@ function App() {
       formOptionsEdits,
       removedFormFieldNames,
       newFormWidgets,
-      newSignatureFields,
       pdfMarkups,
       imageEdits,
     };
@@ -916,7 +953,6 @@ function App() {
       previous.formOptionsEdits !== current.formOptionsEdits ||
       previous.removedFormFieldNames !== current.removedFormFieldNames ||
       previous.newFormWidgets !== current.newFormWidgets ||
-      previous.newSignatureFields !== current.newSignatureFields ||
       previous.pdfMarkups !== current.pdfMarkups ||
       previous.imageEdits !== current.imageEdits
     )) {
@@ -934,7 +970,6 @@ function App() {
     formOptionsEdits,
     removedFormFieldNames,
     newFormWidgets,
-    newSignatureFields,
     pdfMarkups,
     imageEdits,
   ]);
@@ -968,36 +1003,42 @@ function App() {
           const item = rawItem;
           const transform = item.transform;
           const style = textContent.styles[item.fontName];
-          const textDirectionLength = Math.hypot(transform[0], transform[1]);
-          const fontHeight = item.height || textDirectionLength;
-          if (fontHeight <= 0 || textDirectionLength <= 0) return [];
+          const viewportTextTransform = multiplyTransforms(
+            viewport.transform,
+            transform
+          );
+          const fontHeight = Math.hypot(
+            viewportTextTransform[2],
+            viewportTextTransform[3]
+          );
+          if (fontHeight <= 0) return [];
 
-          const directionX = transform[0] / textDirectionLength;
-          const directionY = transform[1] / textDirectionLength;
-          const verticalLength = Math.hypot(transform[2], transform[3]);
-          const verticalX = verticalLength > 0
-            ? transform[2] / verticalLength
-            : -directionY;
-          const verticalY = verticalLength > 0
-            ? transform[3] / verticalLength
-            : directionX;
-          const ascent = (style?.ascent ?? 0.8) * fontHeight;
-          const descent = (style?.descent ?? -0.2) * fontHeight;
+          let angle = Math.atan2(
+            viewportTextTransform[1],
+            viewportTextTransform[0]
+          );
+          if (style?.vertical) angle += Math.PI / 2;
+          const ascentRatio = style?.ascent
+            ?? (style?.descent !== undefined ? 1 + style.descent : 0.8);
+          const fontAscent = fontHeight * ascentRatio;
+          const left = viewportTextTransform[4] + fontAscent * Math.sin(angle);
+          const top = viewportTextTransform[5] - fontAscent * Math.cos(angle);
+          const textWidth = Math.abs(
+            (style?.vertical ? item.height : item.width) * viewport.scale
+          );
+          const directionX = Math.cos(angle);
+          const directionY = Math.sin(angle);
+          const verticalX = -Math.sin(angle);
+          const verticalY = Math.cos(angle);
           const corners = [
-            [transform[4] + verticalX * descent, transform[5] + verticalY * descent],
+            [left, top],
+            [left + directionX * textWidth, top + directionY * textWidth],
+            [left + verticalX * fontHeight, top + verticalY * fontHeight],
             [
-              transform[4] + directionX * item.width + verticalX * descent,
-              transform[5] + directionY * item.width + verticalY * descent,
+              left + directionX * textWidth + verticalX * fontHeight,
+              top + directionY * textWidth + verticalY * fontHeight,
             ],
-            [transform[4] + verticalX * ascent, transform[5] + verticalY * ascent],
-            [
-              transform[4] + directionX * item.width + verticalX * ascent,
-              transform[5] + directionY * item.width + verticalY * ascent,
-            ],
-          ].map(([pdfX, pdfY]) => [
-            viewport.transform[0] * pdfX + viewport.transform[2] * pdfY + viewport.transform[4],
-            viewport.transform[1] * pdfX + viewport.transform[3] * pdfY + viewport.transform[5],
-          ]);
+          ];
           const xs = corners.map(([cornerX]) => cornerX);
           const ys = corners.map(([, cornerY]) => cornerY);
           const x = Math.min(...xs);
@@ -1016,7 +1057,7 @@ function App() {
             y,
             width,
             height,
-            fontSize: fontHeight,
+            fontSize: Math.hypot(transform[2], transform[3]) || item.height,
             scale: viewport.scale,
             baseline: transform[5],
           }];
@@ -1241,7 +1282,6 @@ function App() {
       setNewFormWidgets([]);
       setSelectedFormFieldName(null);
       setDropdownOptionsDraft("");
-      setNewSignatureFields([]);
       setPdfMarkups([]);
       setSelectedMarkupId(null);
       setPlacementTool(null);
@@ -1276,7 +1316,6 @@ function App() {
     setNewFormWidgets([]);
     setSelectedFormFieldName(null);
     setDropdownOptionsDraft("");
-    setNewSignatureFields([]);
     setPdfMarkups([]);
     setSelectedMarkupId(null);
     setPlacementTool(null);
@@ -1533,6 +1572,55 @@ function getPlacementPoint(event: PointerEvent<HTMLDivElement>) {
   };
 }
 
+function getSignaturePadPoint(event: PointerEvent<HTMLDivElement>) {
+  const bounds = event.currentTarget.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(
+      SIGNATURE_PAD_SIZE.width,
+      (event.clientX - bounds.left) * SIGNATURE_PAD_SIZE.width / bounds.width
+    )),
+    y: Math.max(0, Math.min(
+      SIGNATURE_PAD_SIZE.height,
+      (event.clientY - bounds.top) * SIGNATURE_PAD_SIZE.height / bounds.height
+    )),
+  };
+}
+
+function startSignatureStroke(event: PointerEvent<HTMLDivElement>) {
+  event.preventDefault();
+  event.currentTarget.setPointerCapture(event.pointerId);
+  const point = getSignaturePadPoint(event);
+  const stroke = [point.x, point.y];
+  activeInkStrokeRef.current = stroke;
+  setActiveInkStroke(stroke);
+}
+
+function moveSignatureStroke(event: PointerEvent<HTMLDivElement>) {
+  const current = activeInkStrokeRef.current;
+  if (!current) return;
+  const point = getSignaturePadPoint(event);
+  const lastX = current[current.length - 2];
+  const lastY = current[current.length - 1];
+  if (Math.hypot(point.x - lastX, point.y - lastY) < 1) return;
+  const next = [...current, point.x, point.y];
+  activeInkStrokeRef.current = next;
+  setActiveInkStroke(next);
+}
+
+function finishSignatureStroke(event: PointerEvent<HTMLDivElement>) {
+  const current = activeInkStrokeRef.current;
+  if (!current) return;
+  const point = getSignaturePadPoint(event);
+  const lastX = current[current.length - 2];
+  const lastY = current[current.length - 1];
+  const next = Math.hypot(point.x - lastX, point.y - lastY) >= 1
+    ? [...current, point.x, point.y]
+    : current.length === 2 ? [...current, ...current] : current;
+  activeInkStrokeRef.current = null;
+  setActiveInkStroke(null);
+  setInkSignatureStrokes((strokes) => [...strokes, next]);
+}
+
 function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
   if (!type || canvasSize.width <= 0 || canvasSize.height <= 0) return;
   const options = newFieldOptions.split(",").map((option) => option.trim()).filter(Boolean);
@@ -1541,7 +1629,6 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
     text: [170, 30],
     checkbox: [22, 22],
     radio: [94, 22],
-    digitalSignature: [190, 52],
     freeText: [170, 48],
     stickyNote: [28, 28],
     highlight: [120, 22],
@@ -1552,13 +1639,53 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
     line: [100, 2],
     arrow: [100, 2],
     stamp: [100, 38],
-    inkSignature: [140, 50],
   };
   let x = Math.min(gesture.start.x, gesture.end.x);
   let y = Math.min(gesture.start.y, gesture.end.y);
   let width = Math.abs(gesture.end.x - gesture.start.x);
   let height = Math.abs(gesture.end.y - gesture.start.y);
-  if (type === "line" || type === "arrow" || type === "inkSignature") {
+  if (type === "inkSignature") {
+    if (pendingInkStrokes.length === 0) {
+      setNotice("Draw and confirm your signature before placing it.");
+      return;
+    }
+    const placementScale = Math.min(
+      1,
+      canvasSize.width / SIGNATURE_PLACEMENT_SIZE.width,
+      canvasSize.height / SIGNATURE_PLACEMENT_SIZE.height
+    );
+    width = SIGNATURE_PLACEMENT_SIZE.width * placementScale;
+    height = SIGNATURE_PLACEMENT_SIZE.height * placementScale;
+    x = Math.max(0, Math.min(gesture.end.x, canvasSize.width - width));
+    y = Math.max(0, Math.min(gesture.end.y, canvasSize.height - height));
+    const strokes = pendingInkStrokes.map((stroke) =>
+      stroke.map((coordinate, index) =>
+        coordinate * placementScale + (index % 2 === 0 ? x : y)
+      )
+    );
+    const id = crypto.randomUUID();
+    setPdfMarkups((current) => [...current, {
+      id,
+      page,
+      type,
+      x,
+      y,
+      width,
+      height,
+      color: annotationColor,
+      text: "",
+      points: [],
+      strokes,
+      viewportTransform: pageViewportTransform,
+    }]);
+    selectPdfMarkup(id);
+    setPendingInkStrokes([]);
+    setPlacementTool(null);
+    setPlacementPreview(null);
+    setNotice("");
+    return;
+  }
+  if (type === "line" || type === "arrow") {
     const xs = gesture.points.filter((_, index) => index % 2 === 0);
     const ys = gesture.points.filter((_, index) => index % 2 === 1);
     if (xs.length > 0 && ys.length > 0) {
@@ -1633,25 +1760,6 @@ function placePdfItem(type: PlacementTool, gesture: PlacementGesture) {
     return;
   }
 
-  if (type === "digitalSignature") {
-    setNewSignatureFields((current) => [...current, {
-      id,
-      name: `Paperdesk_Signature_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
-      page,
-      x,
-      y,
-      width,
-      height,
-      viewportTransform: pageViewportTransform,
-    }]);
-    setPlacementTool(null);
-    return;
-  }
-
-  if (type === "inkSignature" && gesture.points.length < 4) {
-    setNotice("Draw a signature stroke on the page.");
-    return;
-  }
   setPdfMarkups((current) => [...current, {
     id,
     page,
@@ -1674,23 +1782,30 @@ function startPlacement(event: PointerEvent<HTMLDivElement>) {
   event.preventDefault();
   event.currentTarget.setPointerCapture(event.pointerId);
   const point = getPlacementPoint(event);
-  const gesture = { start: point, end: point, points: [point.x, point.y] };
+  const gesture = {
+    start: point,
+    end: point,
+    points: placementTool === "inkSignature" ? [] : [point.x, point.y],
+  };
   placementGestureRef.current = gesture;
   setPlacementPreview({ type: placementTool, ...gesture });
 }
 
 function movePlacement(event: PointerEvent<HTMLDivElement>) {
   const gesture = placementGestureRef.current;
-  if (!gesture) return;
   const point = getPlacementPoint(event);
-  const points = [...gesture.points];
-  if (
-    placementTool === "inkSignature" &&
-    Math.hypot(point.x - points[points.length - 2], point.y - points[points.length - 1]) >= 2
-  ) {
-    points.push(point.x, point.y);
+  if (!gesture) {
+    if (placementTool === "inkSignature" && pendingInkStrokes.length > 0) {
+      setPlacementPreview({
+        type: placementTool,
+        start: point,
+        end: point,
+        points: [],
+      });
+    }
+    return;
   }
-  const next = { ...gesture, end: point, points };
+  const next = { ...gesture, end: point };
   placementGestureRef.current = next;
   setPlacementPreview({ type: placementTool, ...next });
 }
@@ -1700,9 +1815,7 @@ function finishPlacement(event: PointerEvent<HTMLDivElement>) {
   if (!gesture) return;
   const point = getPlacementPoint(event);
   const finalGesture = { ...gesture, end: point };
-  if (placementTool === "inkSignature") {
-    finalGesture.points = [...gesture.points, point.x, point.y];
-  } else if (placementTool === "line" || placementTool === "arrow") {
+  if (placementTool === "line" || placementTool === "arrow") {
     finalGesture.points = [gesture.start.x, gesture.start.y, point.x, point.y];
   }
   placementGestureRef.current = null;
@@ -1988,19 +2101,6 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
       }
     }
 
-    for (const signatureField of newSignatureFields) {
-      const rect = viewportRectToPdf(
-        {
-          x: signatureField.x,
-          y: signatureField.y,
-          width: signatureField.width,
-          height: signatureField.height,
-        },
-        signatureField.viewportTransform
-      );
-      addDigitalSignatureField(pdf, pdf.getPage(signatureField.page), signatureField.name, rect);
-    }
-
     const viewportPointToPdf = (x: number, y: number, transform: Transform) => {
       const point = viewportRectToPdf({ x, y, width: 0, height: 0 }, transform);
       return [point.x, point.y];
@@ -2040,6 +2140,19 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
           )
         );
       }
+      const strokes = markup.strokes?.map((stroke) => {
+        const pdfStroke: number[] = [];
+        for (let index = 0; index < stroke.length; index += 2) {
+          pdfStroke.push(
+            ...viewportPointToPdf(
+              stroke[index],
+              stroke[index + 1],
+              markup.viewportTransform
+            )
+          );
+        }
+        return pdfStroke;
+      });
       const quadPoints = [
         ...viewportPointToPdf(markup.x, markup.y, markup.viewportTransform),
         ...viewportPointToPdf(markup.x + markup.width, markup.y, markup.viewportTransform),
@@ -2053,7 +2166,7 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
       addNativeMarkup(
         pdf,
         pdf.getPage(markup.page),
-        { ...markup, points, quadPoints },
+        { ...markup, points, strokes, quadPoints },
         rect
       );
     }
@@ -2176,7 +2289,6 @@ function clearPendingDocumentEdits() {
   setNewFormWidgets([]);
   setSelectedFormFieldName(null);
   setDropdownOptionsDraft("");
-  setNewSignatureFields([]);
   setPdfMarkups([]);
   setSelectedMarkupId(null);
   setPlacementTool(null);
@@ -2271,7 +2383,6 @@ async function downloadWithSettings() {
       setNewFormWidgets([]);
       setSelectedFormFieldName(null);
       setDropdownOptionsDraft("");
-      setNewSignatureFields([]);
       setPdfMarkups([]);
       setSelectedMarkupId(null);
       setImageItems([]);
@@ -2468,7 +2579,6 @@ async function downloadWithSettings() {
     removedFormFieldNames.length > 0 ||
     imageEdits.length > 0 ||
     newFormWidgets.length > 0 ||
-    newSignatureFields.length > 0 ||
     pdfMarkups.length > 0;
   const placementTools: Array<{ type: Exclude<PlacementTool, null>; label: string }> = [
     { type: "dropdown", label: "Dropdown" },
@@ -2486,7 +2596,6 @@ async function downloadWithSettings() {
     { type: "stamp", label: "Draft stamp" },
     { type: "inkSignature", label: "Ink signature" },
     { type: "freeText", label: "Written signature" },
-    { type: "digitalSignature", label: "Signature field" },
   ];
   const addTools: Array<{
     type: "textBox" | "signature" | Exclude<PlacementTool, null>;
@@ -2500,7 +2609,7 @@ async function downloadWithSettings() {
     {
       label: "Form fields",
       tools: addTools.filter((tool) =>
-        ["textBox", "dropdown", "text", "checkbox", "radio", "digitalSignature"].includes(tool.type)
+        ["textBox", "dropdown", "text", "checkbox", "radio"].includes(tool.type)
       ),
     },
     {
@@ -2614,6 +2723,10 @@ async function downloadWithSettings() {
                           aria-pressed={tool.type !== "signature" && placementTool === tool.type}
                           onClick={() => {
                             if (tool.type === "signature") {
+                              setPlacementTool(null);
+                              setPlacementPreview(null);
+                              placementGestureRef.current = null;
+                              setPendingInkStrokes([]);
                               setSignatureDialogOpen(true);
                               setWrittenSignatureText("");
                               return;
@@ -2644,6 +2757,7 @@ async function downloadWithSettings() {
                     setPlacementTool(null);
                     setPlacementPreview(null);
                     placementGestureRef.current = null;
+                    if (placementTool === "inkSignature") setPendingInkStrokes([]);
                   }}>
                     Cancel placement
                   </button>
@@ -2666,7 +2780,7 @@ async function downloadWithSettings() {
                     onChange={(event) => setAnnotationColor(event.target.value)}
                   />
                 </label>
-                {(newFormWidgets.length > 0 || newSignatureFields.length > 0 || pdfMarkups.length > 0) && (
+                {(newFormWidgets.length > 0 || pdfMarkups.length > 0) && (
                   <div className="pending-pdf-items">
                     {Array.from(new Set(newFormWidgets.map((widget) => widget.name))).map((name) => {
                       const field = newFormWidgets.find((widget) => widget.name === name);
@@ -2697,15 +2811,6 @@ async function downloadWithSettings() {
                         </div>
                       );
                     })}
-                    {newSignatureFields.map((field) => (
-                      <div key={field.id}>
-                        <span>{field.name}</span>
-                        <button
-                          aria-label={`Remove ${field.name}`}
-                          onClick={() => setNewSignatureFields((current) => current.filter((item) => item.id !== field.id))}
-                        >×</button>
-                      </div>
-                    ))}
                     {pdfMarkups.map((markup) => (
                       <div key={markup.id}>
                         <span>{placementTools.find((tool) => tool.type === markup.type)?.label ?? markup.type}</span>
@@ -3264,28 +3369,6 @@ async function downloadWithSettings() {
                           </Fragment>
                         );
                       })}
-                      {newSignatureFields.filter((field) => field.page === page).map((field) => (
-                        <Fragment key={field.id}>
-                          <Rect
-                            x={field.x}
-                            y={field.y}
-                            width={field.width}
-                            height={field.height}
-                            stroke="#315ee8"
-                            dash={[6, 3]}
-                            strokeWidth={1.5}
-                            listening={false}
-                          />
-                          <KonvaText
-                            x={field.x + 5}
-                            y={field.y + 5}
-                            text="Signature"
-                            fontSize={12}
-                            fill="#315ee8"
-                            listening={false}
-                          />
-                        </Fragment>
-                      ))}
                     </Layer>
                   </Stage>
                 )}
@@ -3424,14 +3507,21 @@ async function downloadWithSettings() {
                     preserveAspectRatio="none"
                     aria-hidden="true"
                   >
-                    <polyline
-                      points={placementPreview.points.map((coordinate) => coordinate.toFixed(2)).join(",")}
-                      fill="none"
-                      stroke={annotationColor}
-                      strokeWidth="3"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
+                    {pendingInkStrokes.map((stroke, strokeIndex) => (
+                      <polyline
+                        key={strokeIndex}
+                        points={stroke.map((coordinate, index) => (
+                          coordinate + (index % 2 === 0
+                            ? placementPreview.end.x
+                            : placementPreview.end.y)
+                        ).toFixed(2)).join(",")}
+                        fill="none"
+                        stroke={annotationColor}
+                        strokeWidth="3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    ))}
                   </svg>
                 )}
                 {placementPreview && placementPreview.type !== "inkSignature" && (
@@ -3483,6 +3573,105 @@ async function downloadWithSettings() {
         ) : (
           <p className="home-prompt">Open a PDF to start editing or export its text to Word.</p>
         )}
+        {signatureDrawingOpen && bytes && (
+          <div className="dialog-backdrop signature-dialog-backdrop">
+            <section className="download-dialog signature-dialog" role="dialog" aria-modal="true" aria-labelledby="signature-drawing-title">
+              <div className="dialog-heading">
+                <div>
+                  <p className="eyebrow">INK SIGNATURE</p>
+                  <h2 id="signature-drawing-title">Draw your signature</h2>
+                </div>
+                <button
+                  className="icon-button"
+                  aria-label="Close signature drawing"
+                  onClick={() => {
+                    setSignatureDrawingOpen(false);
+                    setInkSignatureStrokes([]);
+                    setActiveInkStroke(null);
+                    activeInkStrokeRef.current = null;
+                  }}
+                >×</button>
+              </div>
+              <div
+                className="signature-pad"
+                aria-label="Signature drawing area. Lift your pointer to add another stroke."
+                onPointerDown={startSignatureStroke}
+                onPointerMove={moveSignatureStroke}
+                onPointerUp={finishSignatureStroke}
+                onPointerCancel={finishSignatureStroke}
+              >
+                <svg
+                  viewBox={`0 0 ${SIGNATURE_PAD_SIZE.width} ${SIGNATURE_PAD_SIZE.height}`}
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  {[...inkSignatureStrokes, ...(activeInkStroke ? [activeInkStroke] : [])].map((stroke, index) => (
+                    <polyline
+                      key={index}
+                      points={stroke.map((coordinate) => coordinate.toFixed(2)).join(",")}
+                      fill="none"
+                      stroke={annotationColor}
+                      strokeWidth="4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  ))}
+                </svg>
+              </div>
+              <p className="editor-hint">
+                Draw for as long as you need. Lift your pen or pointer and continue with another
+                stroke; the preview stays visible.
+              </p>
+              <div className="button-row signature-pad-actions">
+                <button
+                  className="secondary"
+                  disabled={inkSignatureStrokes.length === 0 || activeInkStroke !== null}
+                  onClick={() => setInkSignatureStrokes((strokes) => strokes.slice(0, -1))}
+                >
+                  Undo stroke
+                </button>
+                <button
+                  className="secondary"
+                  disabled={inkSignatureStrokes.length === 0 && activeInkStroke === null}
+                  onClick={() => {
+                    setInkSignatureStrokes([]);
+                    setActiveInkStroke(null);
+                    activeInkStrokeRef.current = null;
+                  }}
+                >
+                  Clear
+                </button>
+              </div>
+              <div className="button-row dialog-actions">
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    setSignatureDrawingOpen(false);
+                    setInkSignatureStrokes([]);
+                    setActiveInkStroke(null);
+                    activeInkStrokeRef.current = null;
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="primary"
+                  disabled={inkSignatureStrokes.length === 0 || activeInkStroke !== null}
+                  onClick={() => {
+                    setPendingInkStrokes(fitSignatureStrokes(inkSignatureStrokes));
+                    setSignatureDrawingOpen(false);
+                    setPlacementTool("inkSignature");
+                    setPlacementPreview(null);
+                    placementGestureRef.current = null;
+                    setNotice("Move over the PDF to preview your signature, then click to place it.");
+                  }}
+                >
+                  Confirm signature
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
         {signatureDialogOpen && bytes && (
           <div className="dialog-backdrop signature-dialog-backdrop">
             <section className="download-dialog signature-dialog" role="dialog" aria-modal="true" aria-labelledby="signature-dialog-title">
@@ -3497,7 +3686,10 @@ async function downloadWithSettings() {
                 className="secondary full signature-method-button"
                 onClick={() => {
                   setSignatureDialogOpen(false);
-                  setPlacementTool("inkSignature");
+                  setSignatureDrawingOpen(true);
+                  setInkSignatureStrokes([]);
+                  setActiveInkStroke(null);
+                  activeInkStrokeRef.current = null;
                   setPlacementPreview(null);
                   placementGestureRef.current = null;
                 }}
@@ -3525,6 +3717,7 @@ async function downloadWithSettings() {
                   setPlacementTool("freeText");
                   setPlacementPreview(null);
                   placementGestureRef.current = null;
+                  setPendingInkStrokes([]);
                   setNotice("Click on the PDF page to place your written signature.");
                 }}
               >

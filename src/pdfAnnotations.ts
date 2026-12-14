@@ -26,6 +26,7 @@ export type NativeMarkupData = {
   color: string;
   text: string;
   points: number[];
+  strokes?: number[][];
   quadPoints?: number[];
 };
 
@@ -100,40 +101,8 @@ export function addNativeMarkup(
   } else if (markup.type === "stamp") {
     annotation.set(PDFName.of("Name"), PDFName.of("Draft"));
   } else if (markup.type === "inkSignature") {
-    annotation.set(PDFName.of("InkList"), context.obj([markup.points]));
+    annotation.set(PDFName.of("InkList"), context.obj(markup.strokes ?? [markup.points]));
   }
 
   page.node.addAnnot(context.register(annotation));
-}
-
-export function addDigitalSignatureField(
-  pdf: PDFDocument,
-  page: PDFPage,
-  name: string,
-  rect: PdfRectangle
-) {
-  const context = pdf.context;
-  const form = pdf.getForm();
-  const field = context.obj({
-    FT: PDFName.of("Sig"),
-    T: PDFHexString.fromText(name),
-    Ff: 0,
-    TU: PDFHexString.fromText("Blank signature field; sign using another PDF app."),
-  });
-  const fieldRef = context.register(field);
-  const widget = context.obj({
-    Type: PDFName.of("Annot"),
-    Subtype: PDFName.of("Widget"),
-    Rect: [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height],
-    P: page.ref,
-    Parent: fieldRef,
-    F: 4,
-    BS: { Type: PDFName.of("Border"), W: 1, S: PDFName.of("S") },
-    MK: { BC: [0.19, 0.36, 0.91], BG: [1, 1, 1] },
-  });
-  const widgetRef = context.register(widget);
-  field.set(PDFName.of("Kids"), context.obj([widgetRef]));
-  form.acroForm.addField(fieldRef);
-  form.acroForm.dict.set(PDFName.of("SigFlags"), PDFNumber.of(1));
-  page.node.addAnnot(widgetRef);
 }
