@@ -875,6 +875,7 @@ function App() {
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [viewportScale, setViewportScale] = useState(1);
   const [previewZoom, setPreviewZoom] = useState(100);
+  const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
   const [pageViewportTransform, setPageViewportTransform] = useState<Transform>([
     1, 0, 0, -1, 0, 0,
   ]);
@@ -887,6 +888,7 @@ function App() {
     jpegQuality: 0.9,
   });
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const paperWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const undoStackRef = useRef<EditorSnapshot[]>([]);
@@ -976,7 +978,29 @@ function App() {
   ]);
 
   useEffect(() => {
+    const paperWrap = paperWrapRef.current;
+    if (!paperWrap) return;
+
+    const updateSize = () => {
+      const nextSize = {
+        width: paperWrap.clientWidth,
+        height: paperWrap.clientHeight,
+      };
+      setPreviewSize((current) =>
+        current.width === nextSize.width && current.height === nextSize.height
+          ? current
+          : nextSize
+      );
+    };
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(paperWrap);
+    updateSize();
+    return () => observer.disconnect();
+  }, [bytes, showDrafts]);
+
+  useEffect(() => {
     if (!bytes || !canvasRef.current) return;
+    if (previewSize.width <= 0 || previewSize.height <= 0) return;
     let cancelled = false;
     let cancelRender: (() => void) | undefined;
     async function renderPage() {
@@ -986,8 +1010,11 @@ function App() {
       const pdfPage = await pdf.getPage(page + 1);
       if (cancelled || !canvasRef.current) return;
       const base = pdfPage.getViewport({ scale: 1 });
-      const scale = Math.min(1.6, 980 / base.width, 980 / base.height) *
-        previewZoom / 100;
+      const fitScale = Math.min(
+        Math.max(1, previewSize.width - 24) / base.width,
+        Math.max(1, previewSize.height - 24) / base.height
+      );
+      const scale = Math.min(2.4, fitScale * previewZoom / 100);
       const viewport = pdfPage.getViewport({ scale });
       const pixelRatio = Math.min(window.devicePixelRatio || 1, 3);
       const [textContent, operatorList, editablePdf] = await Promise.all([
@@ -1217,7 +1244,7 @@ function App() {
       cancelled = true;
       cancelRender?.();
     };
-  }, [bytes, page, detectTextEnabled, previewZoom]);
+  }, [bytes, page, detectTextEnabled, previewSize, previewZoom, showDrafts]);
 
   useEffect(() => {
     if (user?.emailVerified) void loadDrafts();
@@ -3111,12 +3138,14 @@ async function downloadWithSettings() {
                 </div>
                 <span className="preview-resolution">High quality preview</span>
               </div>
-              <div className="paper-wrap">
+              <div
+                className={`paper-wrap${previewZoom > 100 ? " is-zoomed" : ""}`}
+                ref={paperWrapRef}
+              >
               <div
                 className="pdf-canvas-layer"
                 style={{
-                  width: `${previewZoom}%`,
-                  maxWidth: `${1400 * previewZoom / 100}px`,
+                  width: canvasSize.width,
                 }}
               >
                 <canvas ref={canvasRef} />
