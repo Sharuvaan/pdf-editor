@@ -874,6 +874,8 @@ function App() {
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [viewportScale, setViewportScale] = useState(1);
+  const [previewZoom, setPreviewZoom] = useState(100);
+  const [previewWidth, setPreviewWidth] = useState(0);
   const [pageViewportTransform, setPageViewportTransform] = useState<Transform>([
     1, 0, 0, -1, 0, 0,
   ]);
@@ -886,6 +888,7 @@ function App() {
     jpegQuality: 0.9,
   });
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const paperWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const undoStackRef = useRef<EditorSnapshot[]>([]);
@@ -975,7 +978,22 @@ function App() {
   ]);
 
   useEffect(() => {
+    const paperWrap = paperWrapRef.current;
+    if (!paperWrap) return;
+
+    const updateWidth = () => {
+      const nextWidth = paperWrap.clientWidth;
+      setPreviewWidth((current) => current === nextWidth ? current : nextWidth);
+    };
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(paperWrap);
+    updateWidth();
+    return () => observer.disconnect();
+  }, [bytes, showDrafts]);
+
+  useEffect(() => {
     if (!bytes || !canvasRef.current) return;
+    if (previewWidth <= 0) return;
     let cancelled = false;
     let cancelRender: (() => void) | undefined;
     async function renderPage() {
@@ -984,7 +1002,11 @@ function App() {
       if (cancelled) return;
       const pdfPage = await pdf.getPage(page + 1);
       if (cancelled || !canvasRef.current) return;
-      const viewport = pdfPage.getViewport({ scale: 1 });
+      const base = pdfPage.getViewport({ scale: 1 });
+      const fitWidthScale = Math.max(1, previewWidth - 12) / base.width;
+      const viewport = pdfPage.getViewport({
+        scale: fitWidthScale * previewZoom / 100,
+      });
       const pixelRatio = Math.min(window.devicePixelRatio || 1, 3);
       const [textContent, operatorList, editablePdf] = await Promise.all([
         detectTextEnabled ? pdfPage.getTextContent() : Promise.resolve(null),
@@ -1213,7 +1235,7 @@ function App() {
       cancelled = true;
       cancelRender?.();
     };
-  }, [bytes, page, detectTextEnabled, showDrafts]);
+  }, [bytes, page, detectTextEnabled, previewWidth, previewZoom, showDrafts]);
 
   useEffect(() => {
     if (user?.emailVerified) void loadDrafts();
@@ -1268,6 +1290,7 @@ function App() {
       setFileName(file.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setPreviewZoom(100);
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
@@ -1301,6 +1324,7 @@ function App() {
     setFileName("");
     setPage(0);
     setPageCount(0);
+    setPreviewZoom(100);
     setTextBoxes([]);
     setSelectedTextId(null);
     setEditingTextBoxId(null);
@@ -2369,6 +2393,7 @@ async function downloadWithSettings() {
       setFileName(draft.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setPreviewZoom(100);
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
@@ -3075,9 +3100,39 @@ async function downloadWithSettings() {
                   <span>PAGE {page + 1} OF {pageCount}</span>
                   <button className="icon-button" aria-label="Next page" disabled={page >= pageCount - 1} onClick={() => setPage((current) => Math.min(pageCount - 1, current + 1))}>›</button>
                 </div>
+                <div className="preview-zoom-controls">
+                  <button
+                    className="icon-button"
+                    aria-label="Zoom out"
+                    disabled={previewZoom <= 50}
+                    onClick={() => setPreviewZoom((zoom) => Math.max(50, zoom - 10))}
+                  >−</button>
+                  <input
+                    type="range"
+                    min="50"
+                    max="200"
+                    step="10"
+                    value={previewZoom}
+                    aria-label="PDF preview zoom"
+                    onChange={(event) => setPreviewZoom(Number(event.target.value))}
+                  />
+                  <span>{previewZoom}%</span>
+                  <button
+                    className="icon-button"
+                    aria-label="Zoom in"
+                    disabled={previewZoom >= 200}
+                    onClick={() => setPreviewZoom((zoom) => Math.min(200, zoom + 10))}
+                  >+</button>
+                  <button className="secondary preview-fit" onClick={() => setPreviewZoom(100)}>
+                    Fit width
+                  </button>
+                </div>
                 <span className="preview-resolution">High quality preview</span>
               </div>
-              <div className="paper-wrap">
+              <div
+                className={`paper-wrap${previewZoom > 100 ? " is-zoomed" : ""}`}
+                ref={paperWrapRef}
+              >
               <div
                 className="pdf-canvas-layer"
                 style={{
