@@ -3124,7 +3124,7 @@ async function downloadWithSettings() {
                     onClick={() => setPreviewZoom((zoom) => Math.min(200, zoom + 10))}
                   >+</button>
                   <button className="secondary preview-fit" onClick={() => setPreviewZoom(100)}>
-                    Fit width
+                    Fit content
                   </button>
                 </div>
                 <span className="preview-resolution">High quality preview</span>
