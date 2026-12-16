@@ -71,7 +71,7 @@ input:focus,textarea:focus{border-color:#6382ed;box-shadow:0 0 0 3px #315ee815}
 .page-controls span{font-size:10px;letter-spacing:.8px}
 .preview-resolution{font-size:10px;letter-spacing:0;color:#8992a1}
 .icon-button{width:30px;height:28px;border:1px solid #e0e4eb;background:white;border-radius:7px;color:#48546a;font-size:17px}
-.paper-wrap{flex:1;min-height:0;overflow:hidden;display:flex;justify-content:center;align-items:flex-start;padding:6px}
+.paper-wrap{flex:1;min-height:0;overflow:auto;display:flex;justify-content:center;align-items:flex-start;padding:6px}
 .paper-wrap canvas{max-width:100%;height:auto;background:white;box-shadow:0 4px 20px #24324918}
 .download-dialog{width:min(100%,500px);padding:26px;background:#fff;border:1px solid #e8ebf0;border-radius:16px;box-shadow:0 22px 80px #15233a33}
 .dialog-backdrop{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:20px;background:#17223880}
