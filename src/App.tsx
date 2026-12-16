@@ -2697,8 +2697,13 @@ async function downloadWithSettings() {
           </div>
           {!showDrafts && <div className="actions">
             {bytes && <button className="danger" disabled={busy} onClick={discardCurrentDocument}>Discard & return home</button>}
+            {bytes && <button className="secondary" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button>}
             {bytes && <button className="secondary" disabled={busy} onClick={() => void convertPdfToWord()}>⇧ Export to Word</button>}
-            <button className="primary" onClick={() => fileInputRef.current?.click()}>＋ Open a PDF</button>
+            {bytes ? (
+              <button className="primary" disabled={busy} onClick={() => setDownloadDialogOpen(true)}>↓ Download PDF</button>
+            ) : (
+              <button className="primary" onClick={() => fileInputRef.current?.click()}>＋ Open a PDF</button>
+            )}
           </div>}
           <input ref={fileInputRef} hidden type="file" accept="application/pdf,.pdf" onChange={(e) => void acceptPdf(e.target.files?.[0])} />
           <input ref={imageInputRef} hidden type="file" accept="image/png,image/jpeg" onChange={(e) => void addOrReplaceImage(e)} />
@@ -3081,11 +3086,6 @@ async function downloadWithSettings() {
                 </p>
               </div>
               <div className="tool-section"><h3>Organize pages</h3><p>Changes apply to page {page + 1}.</p><div className="button-row"><button className="secondary" disabled={page === 0} onClick={() => void movePage(-1)}>↑ Move up</button><button className="secondary" disabled={page >= pageCount - 1} onClick={() => void movePage(1)}>↓ Move down</button></div><button className="secondary full" onClick={() => void extractPage()}>↗ Extract this page</button><button className="danger full" disabled={pageCount <= 1} onClick={() => void updatePdf((pdf) => { pdf.removePage(page); })}>− Remove this page</button><button className="secondary full" onClick={() => void updatePdf((pdf) => { pdf.addPage(); })}>＋ Add blank page</button></div>
-              <div className="panel-footer">
-                <button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button>
-                <button className="secondary full" disabled={busy} onClick={() => void convertPdfToWord()}>{busy ? "Converting…" : "W Export to Word"}</button>
-                <button className="primary full" disabled={busy} onClick={() => setDownloadDialogOpen(true)}>↓ Download PDF</button>
-              </div>
             </aside>
 
             <div className="preview-area">
