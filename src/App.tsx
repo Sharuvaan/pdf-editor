@@ -874,7 +874,7 @@ function App() {
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [viewportScale, setViewportScale] = useState(1);
-  const [previewZoom, setPreviewZoom] = useState(100);
+  const [previewZoom, setPreviewZoom] = useState(120);
   const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
   const [pageViewportTransform, setPageViewportTransform] = useState<Transform>([
     1, 0, 0, -1, 0, 0,
@@ -1299,7 +1299,7 @@ function App() {
       setFileName(file.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
-      setPreviewZoom(100);
+      setPreviewZoom(120);
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
@@ -1333,7 +1333,7 @@ function App() {
     setFileName("");
     setPage(0);
     setPageCount(0);
-    setPreviewZoom(100);
+    setPreviewZoom(120);
     setTextBoxes([]);
     setSelectedTextId(null);
     setEditingTextBoxId(null);
@@ -2402,7 +2402,7 @@ async function downloadWithSettings() {
       setFileName(draft.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
-      setPreviewZoom(100);
+      setPreviewZoom(120);
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
@@ -3133,7 +3133,7 @@ async function downloadWithSettings() {
                     onClick={() => setPreviewZoom((zoom) => Math.min(200, zoom + 10))}
                   >+</button>
                   <button className="secondary preview-fit" onClick={() => setPreviewZoom(100)}>
-                    Reset
+                    Fit
                   </button>
                 </div>
                 <span className="preview-resolution">High quality preview</span>
