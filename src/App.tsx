@@ -423,11 +423,13 @@ function EditablePdfTextBox({
   item,
   selected,
   onSelect,
+  onEdit,
   onChange,
 }: {
   item: EditablePdfText;
   selected: boolean;
   onSelect: () => void;
+  onEdit: () => void;
   onChange: (next: PdfTextEdit) => void;
 }) {
   const groupRef = useRef<Konva.Group>(null);
@@ -448,6 +450,8 @@ function EditablePdfTextBox({
         draggable
         onClick={onSelect}
         onTap={onSelect}
+        onDblClick={onEdit}
+        onDblTap={onEdit}
         onDragStart={onSelect}
         onDragEnd={(event) =>
           onChange({
@@ -842,6 +846,7 @@ function App() {
   const [editingTextBoxId, setEditingTextBoxId] = useState<string | null>(null);
   const [pdfTextItems, setPdfTextItems] = useState<PdfTextItem[]>([]);
   const [selectedPdfTextId, setSelectedPdfTextId] = useState<string | null>(null);
+  const [editingPdfTextId, setEditingPdfTextId] = useState<string | null>(null);
   const [pdfTextEdits, setPdfTextEdits] = useState<PdfTextEdit[]>([]);
   const [formWidgets, setFormWidgets] = useState<PdfFormWidget[]>([]);
   const [formEdits, setFormEdits] = useState<PdfFormEdit[]>([]);
@@ -1088,6 +1093,7 @@ function App() {
 
       setPdfTextItems(extractedText);
       setSelectedPdfTextId(null);
+      setEditingPdfTextId(null);
       setViewportScale(viewport.scale);
       const pdfPages = editablePdf.getPages();
       const detectedWidgets: PdfFormWidget[] = [];
@@ -1294,6 +1300,7 @@ function App() {
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
+      setEditingPdfTextId(null);
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
       setFormEdits([]);
@@ -1328,6 +1335,7 @@ function App() {
     setTextBoxes([]);
     setSelectedTextId(null);
     setEditingTextBoxId(null);
+    setEditingPdfTextId(null);
     setPdfTextItems([]);
     setSelectedPdfTextId(null);
     setPdfTextEdits([]);
@@ -1376,31 +1384,32 @@ function App() {
   }
 
   function addTextBox() {
-  const id = crypto.randomUUID();
+    const id = crypto.randomUUID();
+    setEditingPdfTextId(null);
     setSelectedPdfTextId(null);
 
-  const newBox: TextBox = {
-    id,
-    text: "Double-click or edit this text",
-    x: 40,
-    y: 40,
-    width: 280,
-    fontSize: 24,
-    fontFamily: "Arial",
-    color: "#1e293b",
-    bold: false,
-    italic: false,
-    underline: false,
-    align: "left",
-  };
+    const newBox: TextBox = {
+      id,
+      text: "Double-click or edit this text",
+      x: 40,
+      y: 40,
+      width: 280,
+      fontSize: 24,
+      fontFamily: "Arial",
+      color: "#1e293b",
+      bold: false,
+      italic: false,
+      underline: false,
+      align: "left",
+    };
 
-  setTextBoxes((current) => [...current, newBox]);
-  setSelectedTextId(id);
-  setEditingTextBoxId(null);
-  setSelectedImageId(null);
-  setSelectedPdfTextId(null);
-  setSelectedMarkupId(null);
-}
+    setTextBoxes((current) => [...current, newBox]);
+    setSelectedTextId(id);
+    setEditingTextBoxId(null);
+    setSelectedImageId(null);
+    setSelectedPdfTextId(null);
+    setSelectedMarkupId(null);
+  }
 
 function updateTextBox(id: string, changes: Partial<TextBox>) {
   setTextBoxes((current) =>
@@ -1424,6 +1433,7 @@ function deleteSelectedTextBox() {
 function selectTextBox(id: string) {
   setSelectedTextId(id);
   setEditingTextBoxId(null);
+  setEditingPdfTextId(null);
   setSelectedPdfTextId(null);
   setSelectedImageId(null);
   setSelectedMarkupId(null);
@@ -1437,14 +1447,21 @@ function editTextBoxOnPage(id: string) {
 
 function selectPdfText(item: PdfTextItem) {
   setSelectedPdfTextId(item.id);
+  setEditingPdfTextId(null);
   setSelectedTextId(null);
   setEditingTextBoxId(null);
   setSelectedImageId(null);
   setSelectedMarkupId(null);
 }
 
+function editPdfTextOnPage(item: PdfTextItem) {
+  selectPdfText(item);
+  setEditingPdfTextId(item.id);
+}
+
 function selectPdfMarkup(id: string) {
   setSelectedMarkupId(id);
+  setEditingPdfTextId(null);
   setSelectedPdfTextId(null);
   setSelectedTextId(null);
   setEditingTextBoxId(null);
@@ -1517,6 +1534,7 @@ function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
 function selectPdfFormField(widget: PdfFormWidget | PendingPdfFormWidget) {
   setSelectedFormFieldName(widget.name);
   setEditingTextBoxId(null);
+  setEditingPdfTextId(null);
   setSelectedTextId(null);
   setSelectedPdfTextId(null);
   setSelectedImageId(null);
@@ -1858,6 +1876,7 @@ function selectImage(item: PdfImageItem) {
   setSelectedImageId(item.id);
   setSelectedTextId(null);
   setEditingTextBoxId(null);
+  setEditingPdfTextId(null);
   setSelectedPdfTextId(null);
   setSelectedMarkupId(null);
 }
@@ -1935,6 +1954,7 @@ async function addOrReplaceImage(event: ChangeEvent<HTMLInputElement>) {
       setImageEdits((current) => [...current, image]);
       setSelectedImageId(image.id);
       setSelectedTextId(null);
+      setEditingPdfTextId(null);
       setSelectedPdfTextId(null);
     }
   } catch (error) {
@@ -2303,6 +2323,7 @@ function clearPendingDocumentEdits() {
   setTextBoxes([]);
   setSelectedTextId(null);
   setEditingTextBoxId(null);
+  setEditingPdfTextId(null);
   setPdfTextEdits([]);
   setSelectedPdfTextId(null);
   setFormEdits([]);
@@ -2397,6 +2418,7 @@ async function downloadWithSettings() {
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
+      setEditingPdfTextId(null);
       setPdfTextEdits([]);
       setSelectedPdfTextId(null);
       setFormEdits([]);
@@ -2555,6 +2577,12 @@ async function downloadWithSettings() {
   );
   const selectedPdfTextEdit = pdfTextEdits.find(
     (edit) => edit.id === selectedPdfTextId && edit.page === page
+  );
+  const editingPdfTextItem = pdfTextItems.find(
+    (item) => item.id === editingPdfTextId
+  );
+  const editingPdfTextEdit = pdfTextEdits.find(
+    (edit) => edit.id === editingPdfTextId && edit.page === page
   );
   const selectedImageEdit = imageEdits.find((edit) => edit.id === selectedImageId);
   const selectedImage = imageItems.find((item) => item.id === selectedImageId);
@@ -2883,7 +2911,7 @@ async function downloadWithSettings() {
               </div>
               <div className="tool-section text-editor-tools">
                 <h3>Text editor</h3>
-                <p>Select text on the PDF to replace or remove it.</p>
+                <p>Double-click detected text to edit it on the preview, or select it to edit here.</p>
                 <label className="format-controls detect-text-control">
                   <input
                     type="checkbox"
@@ -3202,6 +3230,7 @@ async function downloadWithSettings() {
                               item={current}
                               selected={selectedPdfTextId === item.id}
                               onSelect={() => selectPdfText(item)}
+                              onEdit={() => editPdfTextOnPage(item)}
                               onChange={updatePdfTextEdit}
                             />
                           </Fragment>
@@ -3619,6 +3648,37 @@ async function downloadWithSettings() {
                     onBlur={() => setEditingTextBoxId(null)}
                     onKeyDown={(event) => {
                       if (event.key === "Escape") setEditingTextBoxId(null);
+                    }}
+                    onPointerDown={(event) => event.stopPropagation()}
+                  />
+                )}
+                {editingPdfTextItem && canvasSize.width > 0 && canvasSize.height > 0 && (
+                  <textarea
+                    className="pdf-inline-text-editor"
+                    aria-label="Edit detected PDF text on the preview"
+                    autoFocus
+                    rows={2}
+                    value={editingPdfTextEdit?.replacement ?? editingPdfTextItem.text}
+                    style={{
+                      left: `${(editingPdfTextItem.x / canvasSize.width) * 100}%`,
+                      top: `${(editingPdfTextItem.y / canvasSize.height) * 100}%`,
+                      width: `${(Math.max(1, Math.min(
+                        canvasSize.width - editingPdfTextItem.x,
+                        Math.max(editingPdfTextItem.width, 120)
+                      )) / canvasSize.width) * 100}%`,
+                      minHeight: `${Math.max(
+                        32,
+                        editingPdfTextItem.height,
+                        editingPdfTextItem.fontSize * editingPdfTextItem.scale * 1.6
+                      ) * canvasDisplayScale}px`,
+                      color: "#000",
+                      fontSize: `${Math.max(4, editingPdfTextItem.fontSize * editingPdfTextItem.scale * canvasDisplayScale)}px`,
+                      fontFamily: "Arial, sans-serif",
+                    }}
+                    onChange={(event) => updateSelectedPdfText(event.target.value)}
+                    onBlur={() => setEditingPdfTextId(null)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") setEditingPdfTextId(null);
                     }}
                     onPointerDown={(event) => event.stopPropagation()}
                   />
