@@ -874,6 +874,8 @@ function App() {
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [viewportScale, setViewportScale] = useState(1);
+  const [previewZoom, setPreviewZoom] = useState(100);
+  const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
   const [pageViewportTransform, setPageViewportTransform] = useState<Transform>([
     1, 0, 0, -1, 0, 0,
   ]);
@@ -886,6 +888,7 @@ function App() {
     jpegQuality: 0.9,
   });
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const paperWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const undoStackRef = useRef<EditorSnapshot[]>([]);
@@ -975,7 +978,28 @@ function App() {
   ]);
 
   useEffect(() => {
-    if (!bytes || !canvasRef.current) return;
+    const paperWrap = paperWrapRef.current;
+    if (!paperWrap) return;
+
+    const updateSize = () => {
+      setPreviewSize({
+        width: paperWrap.clientWidth,
+        height: paperWrap.clientHeight,
+      });
+    };
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(paperWrap);
+    updateSize();
+    return () => observer.disconnect();
+  }, [bytes]);
+
+  useEffect(() => {
+    if (
+      !bytes ||
+      !canvasRef.current ||
+      previewSize.width <= 0 ||
+      previewSize.height <= 0
+    ) return;
     let cancelled = false;
     let cancelRender: (() => void) | undefined;
     async function renderPage() {
@@ -985,7 +1009,13 @@ function App() {
       const pdfPage = await pdf.getPage(page + 1);
       if (cancelled || !canvasRef.current) return;
       const base = pdfPage.getViewport({ scale: 1 });
-      const scale = Math.min(1.6, 980 / base.width, 980 / base.height);
+      const availableWidth = Math.max(1, previewSize.width - 24);
+      const availableHeight = Math.max(1, previewSize.height - 24);
+      const fitScale = Math.min(
+        availableWidth / base.width,
+        availableHeight / base.height
+      );
+      const scale = Math.min(2.4, fitScale * previewZoom / 100);
       const viewport = pdfPage.getViewport({ scale });
       const pixelRatio = Math.min(window.devicePixelRatio || 1, 3);
       const [textContent, operatorList, editablePdf] = await Promise.all([
@@ -1215,7 +1245,7 @@ function App() {
       cancelled = true;
       cancelRender?.();
     };
-  }, [bytes, page, detectTextEnabled]);
+  }, [bytes, page, detectTextEnabled, previewSize, previewZoom]);
 
   useEffect(() => {
     if (user?.emailVerified) void loadDrafts();
@@ -1270,6 +1300,7 @@ function App() {
       setFileName(file.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setPreviewZoom(100);
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
@@ -1303,6 +1334,7 @@ function App() {
     setFileName("");
     setPage(0);
     setPageCount(0);
+    setPreviewZoom(100);
     setTextBoxes([]);
     setSelectedTextId(null);
     setEditingTextBoxId(null);
@@ -2371,6 +2403,7 @@ async function downloadWithSettings() {
       setFileName(draft.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setPreviewZoom(100);
       setTextBoxes([]);
       setSelectedTextId(null);
       setEditingTextBoxId(null);
@@ -2517,6 +2550,7 @@ async function downloadWithSettings() {
       link.download = `${fileName.replace(/\.pdf$/i, "") || "paperdesk-export"}.docx`;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setDownloadDialogOpen(false);
       setNotice("Word document exported. Text and page breaks are included; original layout, images, and form controls may not be preserved.");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not export this PDF to Word.");
@@ -3057,7 +3091,11 @@ async function downloadWithSettings() {
                 </p>
               </div>
               <div className="tool-section"><h3>Organize pages</h3><p>Changes apply to page {page + 1}.</p><div className="button-row"><button className="secondary" disabled={page === 0} onClick={() => void movePage(-1)}>↑ Move up</button><button className="secondary" disabled={page >= pageCount - 1} onClick={() => void movePage(1)}>↓ Move down</button></div><button className="secondary full" onClick={() => void extractPage()}>↗ Extract this page</button><button className="danger full" disabled={pageCount <= 1} onClick={() => void updatePdf((pdf) => { pdf.removePage(page); })}>− Remove this page</button><button className="secondary full" onClick={() => void updatePdf((pdf) => { pdf.addPage(); })}>＋ Add blank page</button></div>
-              <div className="panel-footer"><button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button><button className="primary full" disabled={busy} onClick={() => setDownloadDialogOpen(true)}>↓ Download PDF</button></div>
+              <div className="panel-footer">
+                <button className="secondary full" disabled={busy} onClick={() => void saveDraft()}>▣ Save as draft</button>
+                <button className="secondary full" disabled={busy} onClick={() => void convertPdfToWord()}>{busy ? "Converting…" : "W Export to Word"}</button>
+                <button className="primary full" disabled={busy} onClick={() => setDownloadDialogOpen(true)}>↓ Download PDF</button>
+              </div>
             </aside>
 
             <div className="preview-area">
@@ -3072,14 +3110,39 @@ async function downloadWithSettings() {
                   <span>PAGE {page + 1} OF {pageCount}</span>
                   <button className="icon-button" aria-label="Next page" disabled={page >= pageCount - 1} onClick={() => setPage((current) => Math.min(pageCount - 1, current + 1))}>›</button>
                 </div>
-                <span className="preview-resolution">High quality preview</span>
+                <div className="preview-zoom-controls">
+                  <button
+                    className="icon-button"
+                    aria-label="Zoom out"
+                    disabled={previewZoom <= 50}
+                    onClick={() => setPreviewZoom((zoom) => Math.max(50, zoom - 10))}
+                  >−</button>
+                  <input
+                    type="range"
+                    min="50"
+                    max="200"
+                    step="10"
+                    value={previewZoom}
+                    aria-label="PDF preview zoom"
+                    onChange={(event) => setPreviewZoom(Number(event.target.value))}
+                  />
+                  <span>{previewZoom}%</span>
+                  <button
+                    className="icon-button"
+                    aria-label="Zoom in"
+                    disabled={previewZoom >= 200}
+                    onClick={() => setPreviewZoom((zoom) => Math.min(200, zoom + 10))}
+                  >+</button>
+                  <button className="secondary preview-fit" onClick={() => setPreviewZoom(100)}>
+                    Fit
+                  </button>
+                </div>
               </div>
-              <div className="paper-wrap">
+              <div className="paper-wrap" ref={paperWrapRef}>
               <div
                 className="pdf-canvas-layer"
                 style={{
-                  width: "100%",
-                  maxWidth: 1400,
+                  width: canvasSize.width,
                 }}
               >
                 <canvas ref={canvasRef} />
@@ -3788,6 +3851,9 @@ async function downloadWithSettings() {
               )}
               <div className="button-row dialog-actions">
                 <button className="secondary" disabled={busy} onClick={() => setDownloadDialogOpen(false)}>Cancel</button>
+                <button className="secondary" disabled={busy} onClick={() => void convertPdfToWord()}>
+                  {busy ? "Converting…" : "Export to Word"}
+                </button>
                 <button className="primary" disabled={busy} onClick={() => void downloadWithSettings()}>
                   {busy ? "Preparing PDF…" : hasPendingDocumentChanges ? "Apply & download" : "Download"}
                 </button>
