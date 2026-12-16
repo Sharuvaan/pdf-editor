@@ -1010,10 +1010,10 @@ function App() {
       if (cancelled || !canvasRef.current) return;
       const base = pdfPage.getViewport({ scale: 1 });
       const fitScale = Math.min(
-        Math.max(1, previewSize.width - 24) / base.width,
-        Math.max(1, previewSize.height - 24) / base.height
+        Math.max(1, previewSize.width - 12) / base.width,
+        Math.max(1, previewSize.height - 12) / base.height
       );
-      const scale = Math.min(2.4, fitScale);
+      const scale = fitScale;
       const viewport = pdfPage.getViewport({ scale });
       const pixelRatio = Math.min(window.devicePixelRatio || 1, 3);
       const [textContent, operatorList, editablePdf] = await Promise.all([
