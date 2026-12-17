@@ -33,9 +33,11 @@ import {
 } from "firebase/firestore";
 import { deleteObject, getBytes, ref, uploadBytes } from "firebase/storage";
 import {
+  PDFButton,
   PDFCheckBox,
   PDFDocument,
   PDFDropdown,
+  PDFOptionList,
   PDFRadioGroup,
   PDFSignature,
   PDFTextField,
@@ -100,10 +102,19 @@ type PdfFormWidget = {
   id: string;
   name: string;
   page: number;
-  type: "dropdown" | "checkbox" | "text" | "radio" | "signature";
-  value: string | boolean;
+  type:
+    | "dropdown"
+    | "optionList"
+    | "checkbox"
+    | "text"
+    | "richText"
+    | "radio"
+    | "signature"
+    | "button";
+  value: string | string[] | boolean;
   options: string[];
   option?: string;
+  multiple?: boolean;
   x: number;
   y: number;
   width: number;
@@ -112,8 +123,8 @@ type PdfFormWidget = {
 
 type PdfFormEdit = {
   name: string;
-  type: Exclude<PdfFormWidget["type"], "signature">;
-  value: string | boolean;
+  type: Exclude<PdfFormWidget["type"], "signature" | "button" | "richText">;
+  value: string | string[] | boolean;
 };
 
 type PdfFormOptionsEdit = {
@@ -122,7 +133,7 @@ type PdfFormOptionsEdit = {
 };
 
 type PendingPdfFormWidget = Omit<PdfFormWidget, "type"> & {
-  type: Exclude<PdfFormWidget["type"], "signature">;
+  type: Exclude<PdfFormWidget["type"], "signature" | "button" | "richText" | "optionList">;
   viewportTransform: Transform;
 };
 
@@ -142,7 +153,7 @@ type PdfMarkup = {
 };
 
 type PlacementTool =
-  | Exclude<PdfFormWidget["type"], "signature">
+  | Exclude<PdfFormWidget["type"], "signature" | "button" | "richText" | "optionList">
   | NativeMarkupType
   | null;
 
@@ -839,7 +850,7 @@ function App() {
   const [fileName, setFileName] = useState("");
   const [page, setPage] = useState(0);
   const [pageCount, setPageCount] = useState(0);
-  const [detectTextEnabled, setDetectTextEnabled] = useState(false);
+  const [detectTextEnabled, setDetectTextEnabled] = useState(true);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [textBoxes, setTextBoxes] = useState<TextBox[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
@@ -1100,41 +1111,57 @@ function App() {
       const skippedRichTextFields: string[] = [];
       for (const field of editablePdf.getForm().getFields()) {
         let type: PdfFormWidget["type"];
-        let value: string | boolean;
+        let value: string | string[] | boolean;
         let options: string[];
+        let multiple = false;
         if (field instanceof PDFDropdown) {
           type = "dropdown";
           value = field.getSelected()[0] ?? "";
           options = field.getOptions();
+        } else if (field instanceof PDFOptionList) {
+          type = "optionList";
+          value = field.getSelected();
+          options = field.getOptions();
+          multiple = field.isMultiselect();
         } else if (field instanceof PDFCheckBox) {
           type = "checkbox";
           value = field.isChecked();
           options = [];
         } else if (field instanceof PDFTextField) {
           if (field.isRichFormatted()) {
+            type = "richText";
+            value = "";
+            options = [];
             skippedRichTextFields.push(field.getName());
-            continue;
-          }
-          type = "text";
-          try {
-            value = field.getText() ?? "";
-          } catch (error) {
-            if (
-              error instanceof Error &&
-              error.message.startsWith("Reading rich text fields is not supported:")
-            ) {
-              skippedRichTextFields.push(field.getName());
-              continue;
+          } else {
+            type = "text";
+            try {
+              value = field.getText() ?? "";
+              options = [];
+            } catch (error) {
+              if (
+                error instanceof Error &&
+                error.message.startsWith("Reading rich text fields is not supported:")
+              ) {
+                type = "richText";
+                value = "";
+                options = [];
+                skippedRichTextFields.push(field.getName());
+              } else {
+                throw error;
+              }
             }
-            throw error;
           }
-          options = [];
         } else if (field instanceof PDFRadioGroup) {
           type = "radio";
           value = field.getSelected() ?? "";
           options = field.getOptions();
         } else if (field instanceof PDFSignature) {
           type = "signature";
+          value = "";
+          options = [];
+        } else if (field instanceof PDFButton) {
+          type = "button";
           value = "";
           options = [];
         } else {
@@ -1157,6 +1184,7 @@ function App() {
             type,
             value,
             options,
+            multiple,
             option: type === "radio" ? options[widgetIndex] : undefined,
             x: Math.min(viewportRect[0], viewportRect[2]),
             y: Math.min(viewportRect[1], viewportRect[3]),
@@ -1296,6 +1324,7 @@ function App() {
       setFileName(file.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setDetectTextEnabled(true);
       setPreviewZoom(100);
       setTextBoxes([]);
       setSelectedTextId(null);
@@ -1518,8 +1547,12 @@ function updatePdfTextEdit(next: PdfTextEdit) {
   });
 }
 
-function updateFormValue(widget: PdfFormWidget, value: string | boolean) {
-  if (widget.type === "signature") return;
+function updateFormValue(widget: PdfFormWidget, value: string | string[] | boolean) {
+  if (
+    widget.type === "signature" ||
+    widget.type === "button" ||
+    widget.type === "richText"
+  ) return;
   selectPdfFormField(widget);
   const type = widget.type;
   setFormEdits((current) => {
@@ -2236,6 +2269,13 @@ async function buildEditedPdf(settings: ImageExportSettings): Promise<Uint8Array
           if (edit.value) field.select(edit.value);
           else field.clear();
           field.updateAppearances(fonts.regular);
+        } else if (edit.type === "optionList" && field instanceof PDFOptionList) {
+          if (!Array.isArray(edit.value) || !edit.value.every((value) => typeof value === "string")) {
+            throw new Error(`Invalid value for option list "${edit.name}".`);
+          }
+          if (edit.value.length > 0) field.select(edit.value);
+          else field.clear();
+          field.updateAppearances(fonts.regular);
         } else if (edit.type === "checkbox" && field instanceof PDFCheckBox) {
           if (typeof edit.value !== "boolean") {
             throw new Error(`Invalid value for checkbox "${edit.name}".`);
@@ -2414,6 +2454,7 @@ async function downloadWithSettings() {
       setFileName(draft.name);
       setPageCount(loaded.getPageCount());
       setPage(0);
+      setDetectTextEnabled(true);
       setPreviewZoom(100);
       setTextBoxes([]);
       setSelectedTextId(null);
@@ -3502,6 +3543,26 @@ async function downloadWithSettings() {
                       </div>
                     );
                   }
+                  if (widget.type === "button" || widget.type === "richText") {
+                    return (
+                      <div
+                        key={widget.id}
+                        className={`pdf-form-control pdf-form-control-detected${selectedClass}`}
+                        aria-label={`${widget.name} ${widget.type === "button" ? "button" : "rich-text field"}`}
+                        title={`${widget.name}${widget.type === "richText" ? ": rich-text field (read-only)" : ": button field"}`}
+                        style={position}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => selectPdfFormField(widget)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            selectPdfFormField(widget);
+                          }
+                        }}
+                      />
+                    );
+                  }
                   if (widget.type === "dropdown") {
                     return (
                       <select
@@ -3515,6 +3576,31 @@ async function downloadWithSettings() {
                         onChange={(event) => updateFormValue(widget, event.target.value)}
                       >
                         {!value && <option value="">Select…</option>}
+                        {dropdownOptions.map((option) => (
+                          <option key={option} value={option}>{option}</option>
+                        ))}
+                      </select>
+                    );
+                  }
+                  if (widget.type === "optionList") {
+                    const selectedOptions = Array.isArray(value) ? value : [];
+                    return (
+                      <select
+                        key={widget.id}
+                        className={`pdf-form-control${selectedClass}`}
+                        aria-label={widget.name}
+                        title={widget.name}
+                        style={position}
+                        multiple={widget.multiple}
+                        value={widget.multiple ? selectedOptions : selectedOptions[0] ?? ""}
+                        onFocus={() => selectPdfFormField(widget)}
+                        onChange={(event) => updateFormValue(
+                          widget,
+                          widget.multiple
+                            ? Array.from(event.currentTarget.selectedOptions, (option) => option.value)
+                            : event.currentTarget.value ? [event.currentTarget.value] : []
+                        )}
+                      >
                         {dropdownOptions.map((option) => (
                           <option key={option} value={option}>{option}</option>
                         ))}
